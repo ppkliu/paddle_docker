@@ -6,6 +6,11 @@ historical peak after a large document. When OCR_RELEASE_MEMORY is on, every
 request ends by shrinking each predictor's memory pool and emptying Paddle's
 CUDA cache. This runs inside PaddleX's serial worker thread, after the
 pipeline call has finished, so it never overlaps with inference.
+
+It also removes PaddleX's silent page cap: the OCR app reads at most
+`max_num_input_imgs` pages (default 10) and drops the rest with errorCode 0.
+Here every page is read, and a PDF with more than OCR_MAX_PAGES pages is
+rejected with 422 instead of being truncated.
 """
 
 import argparse
@@ -89,6 +94,43 @@ def _wrap_predict(pipeline, release):
     pipeline.predict = predict
 
 
+def _env_int(name: str, default: int) -> int:
+    value = os.environ.get(name, "").strip()
+    return int(value) if value else default
+
+
+def _apply_page_limit(config, max_pages: int) -> None:
+    """Read every PDF page; reject (422) PDFs longer than max_pages (0 = no limit)."""
+    serving = config.get("Serving") or {}
+    extra = dict(serving.get("extra") or {})
+    extra["max_num_input_imgs"] = None  # None = no truncation
+    serving["extra"] = extra
+    config["Serving"] = serving
+    if max_pages <= 0:
+        return
+
+    import pypdfium2 as pdfium
+    from paddlex.inference.serving.infra import utils as serving_utils
+
+    original = serving_utils.read_pdf
+
+    def read_pdf(bytes_, max_num_imgs=None):
+        doc = pdfium.PdfDocument(bytes_)
+        try:
+            pages = len(doc)
+        finally:
+            doc.close()
+        if pages > max_pages:
+            # ImageTooLargeError is the one error the OCR app turns into a 422 with our message
+            raise serving_utils.ImageTooLargeError(
+                f"PDF has {pages} pages; at most {max_pages} per request (OCR_MAX_PAGES). "
+                "Split the file and send the parts."
+            )
+        return original(bytes_, max_num_imgs=max_num_imgs)
+
+    serving_utils.read_pdf = read_pdf
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--pipeline", default=os.environ.get("OCR_PIPELINE_CONFIG", "OCR"))
@@ -109,6 +151,10 @@ def main() -> None:
         log.info("memory release after each request: on (%d predictors)", len(predictors))
     else:
         log.info("memory release after each request: off")
+
+    max_pages = _env_int("OCR_MAX_PAGES", 100)
+    _apply_page_limit(config, max_pages)
+    log.info("max PDF pages per request: %s", max_pages if max_pages > 0 else "unlimited")
 
     app = create_pipeline_app(pipeline, config)
     run_server(app, host=args.host, port=args.port)

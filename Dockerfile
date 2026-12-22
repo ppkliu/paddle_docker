@@ -51,7 +51,8 @@ RUN chmod +x /usr/local/bin/select-gpu.sh
 COPY server/ /app/server/
 COPY config/ /app/config/
 ENV OCR_PIPELINE_CONFIG=/app/config/OCR.yaml \
-    OCR_RELEASE_MEMORY=1
+    OCR_RELEASE_MEMORY=1 \
+    OCR_MAX_PAGES=100
 
 # OCR serving port
 EXPOSE 8866
