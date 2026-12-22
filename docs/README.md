@@ -5,12 +5,13 @@
 | 分類 | 文件 | 內容 |
 |------|------|------|
 | `usage/` 使用方式 | [API_USAGE.md](usage/API_USAGE.md) | `run.sh` 指令、`/ocr` 請求與回應格式、curl / Python 範例、效能參數、常見錯誤 |
+| | [ZH_TESTING.md](usage/ZH_TESTING.md) | 中文測試資料放哪裡、現有測試集、評估指令與目前結果 |
 | `ops/` 維運程序 | [REMOTE_DEPLOY.md](ops/REMOTE_DEPLOY.md) | 遠端 GPU 主機的第一次部署、更新重建、離線搬運、回退、已知陷阱 |
 | | [DRIVER_UPGRADE_CUDA13.md](ops/DRIVER_UPGRADE_CUDA13.md) | NVIDIA driver 升級到 580（CUDA 13）的步驟與回退 |
 | `reports/` 實測紀錄 | [RESOURCE_USAGE.md](reports/RESOURCE_USAGE.md) | 磁碟、RAM、VRAM 用量與處理速度實測，含調校前後 A/B 對照 |
 | | [verify-env.result.txt](reports/verify-env.result.txt) | `verify-env.sh` 某次的輸出。該主機無外網，結果不能當作驗證依據 |
 | `analysis/` 分析與設計 | [MEMORY_TUNING.md](analysis/MEMORY_TUNING.md) | 記憶體花在哪裡、降低峰值的方法、已實作的回收機制、容量估算 |
-| | [CONCURRENCY_DESIGN.md](analysis/CONCURRENCY_DESIGN.md) | 多文件併發處理：現況限制、三種設計、建議路線、副本數估算（尚未實作） |
+| | [CONCURRENCY_DESIGN.md](analysis/CONCURRENCY_DESIGN.md) | 多文件併發處理：頁數與記憶體實測、大檔落地與 429 准入、記憶體預算式佇列（尚未實作） |
 | | [OCR_SERVICE_READINESS.md](analysis/OCR_SERVICE_READINESS.md) | 原始 Docker 設定能否啟動 PDF OCR 服務的審查（已修正，保留為紀錄） |
 
 建置與執行用的檔案（`Dockerfile`、`docker-compose.yml`、`.env.example`、`*.sh`、`server/`、`config/`）不在 docs 裡。

@@ -117,6 +117,8 @@ for i, page in enumerate(resp["result"]["ocrResults"], 1):
 - 很小的字（註腳）漏偵測：調高 `limit_side_len`（2000–2560），或單一請求帶 `textDetLimitSideLen`
 - 想回到官方原始行為：`.env` 設 `OCR_PIPELINE_CONFIG=OCR`
 - 只要文字時一律帶 `"visualize": false`：每頁會少 3 張 base64 圖片（10 頁約 28 MB）
+- 單一請求最多 `OCR_MAX_PAGES` 頁（預設 100）。服務會先把所有頁渲染進 RAM，頁數越多峰值越高，
+  而且每頁更慢；建議 client 把大 PDF 切成每份 5–10 頁送出，數據見 [../analysis/CONCURRENCY_DESIGN.md](../analysis/CONCURRENCY_DESIGN.md) 1.3 節
 
 ## 4. 常見錯誤
 
@@ -126,4 +128,5 @@ for i, page in enumerate(resp["result"]["ocrResults"], 1):
 | `/health` 一直失敗 | 第一次啟動在下載模型；看 `./run.sh logs` |
 | 請求逾時 | 頁數多；服務一次只處理一個請求（見 [../analysis/CONCURRENCY_DESIGN.md](../analysis/CONCURRENCY_DESIGN.md)），排隊時間也算在內。加大 client timeout |
 | `500 Internal server error`（帶了 `useDocUnwarping: true`） | 服務沒有載入 UVDoc，見第 3 節 |
+| `422`，訊息是 `PDF has N pages; at most M per request` | 超過 `OCR_MAX_PAGES`，把 PDF 切小再送，或調高上限 |
 | 結果是空陣列 | `fileType` 填錯（PDF 填成 1），或頁面是空白 / 純圖 |
