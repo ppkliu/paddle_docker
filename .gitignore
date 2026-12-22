@@ -1,0 +1,11 @@
+# 實際環境設定（只提交 .env.example）
+.env
+.env.*
+!.env.example
+
+# 執行期資料與模型快取（數 GB，不進版控）
+data/
+models/
+
+# 搬移 / 備份區
+bak/

@@ -1,0 +1,48 @@
+services:
+  paddleocr:
+    build:
+      context: .
+      args:
+        CUDA_VERSION: ${CUDA_VERSION:-12.6.3}
+        CUDNN_TAG: ${CUDNN_TAG:-cudnn}
+        UBUNTU_VERSION: ${UBUNTU_VERSION:-24.04}
+        PADDLE_VERSION: ${PADDLE_VERSION:-3.2.2}
+        PADDLEOCR_VERSION: ${PADDLEOCR_VERSION:-3.8.0}
+        PADDLE_CU_INDEX: ${PADDLE_CU_INDEX:-cu126}
+    image: paddleocr:latest
+    container_name: paddleocr
+    ports:
+      - "${PADDLEOCR_PORT:-8866}:8866"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      - ./data:/app/data
+      # 模型快取（容器內 PADDLE_PDX_CACHE_HOME=/models）；內網主機可預先放好模型
+      - ${PADDLEOCR_MODELS_DIR:-./models}:/models
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      # GPU 挑選（select-gpu.sh）:
+      #   預設: 記憶體 + 利用率加權（50/50）挑分數最低的卡
+      #   PADDLE_GPU_INDEX=2  → 強制指定卡
+      #   PADDLE_GPU_ALL=1    → 暴露所有卡（serving 仍只用 gpu:0）
+      #   PADDLE_GPU_WEIGHT_UTIL=0 → 退回純記憶體規則
+      - PADDLE_GPU_INDEX=${PADDLE_GPU_INDEX:-}
+      - PADDLE_GPU_ALL=${PADDLE_GPU_ALL:-0}
+      - PADDLE_GPU_WEIGHT_MEM=${PADDLE_GPU_WEIGHT_MEM:-50}
+      - PADDLE_GPU_WEIGHT_UTIL=${PADDLE_GPU_WEIGHT_UTIL:-50}
+      - PADDLE_GPU_SAMPLES=${PADDLE_GPU_SAMPLES:-3}
+      # 模型下載來源 / 離線（見 .env.example）
+      - PADDLE_PDX_MODEL_SOURCE=${PADDLE_PDX_MODEL_SOURCE:-huggingface}
+      # PaddleX 把任何非空字串（包括 "False"）都當成 true，關閉時必須留空
+      - PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=${PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK:-}
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
