@@ -7,6 +7,10 @@ request ends by shrinking each predictor's memory pool and emptying Paddle's
 CUDA cache. This runs inside PaddleX's serial worker thread, after the
 pipeline call has finished, so it never overlaps with inference.
 
+RAM is reclaimed too: PaddleX's worker thread no longer keeps the last request's
+pages and results alive while idle, and once each response has been sent a full gc
+pass and malloc_trim return the freed memory to the OS.
+
 It also removes PaddleX's silent page cap: the OCR app reads at most
 `max_num_input_imgs` pages (default 10) and drops the rest with errorCode 0.
 Here every page is read, and a PDF with more than OCR_MAX_PAGES pages is
@@ -14,6 +18,7 @@ rejected with 422 instead of being truncated.
 """
 
 import argparse
+import asyncio
 import gc
 import logging
 import os
@@ -94,6 +99,72 @@ def _wrap_predict(pipeline, release):
     pipeline.predict = predict
 
 
+def _patch_worker_references():
+    """Stop PaddleX's serial worker thread from holding the last request's data.
+
+    PipelineWrapper._worker keeps `item`, `args` and `result` as locals until the next
+    request arrives, so the rendered pages and results of the last request (about 1.3 GiB
+    for 30 A4 pages) stay alive for as long as the service is idle. This copy of the loop
+    drops them as soon as the result has been handed to the event loop.
+    """
+    from paddlex.inference.serving.basic_serving import _app
+
+    def _worker(self):
+        assert self._queue is not None
+        while not self._closed:
+            item = self._queue.get()
+            if item is None:
+                break
+            func, args, kwargs, fut = item
+            item = None
+            result = None
+            try:
+                result = func(*args, **kwargs)
+                self._loop.call_soon_threadsafe(fut.set_result, result)
+            except Exception as e:
+                self._loop.call_soon_threadsafe(fut.set_exception, e)
+            finally:
+                self._queue.task_done()
+                func = args = kwargs = fut = result = None
+
+    if hasattr(_app.PipelineWrapper, "_worker"):
+        _app.PipelineWrapper._worker = _worker
+    else:
+        log.warning("PipelineWrapper._worker not found; idle memory may stay high")
+
+
+class _TrimAfterResponse:
+    """ASGI middleware: after a response has been sent, collect garbage and trim the heap.
+
+    The release inside predict runs before the HTTP handler drops its references to the
+    decoded file, the rendered page images and the results. Those objects sit in reference
+    cycles, so they are freed only by a full gc pass, which Python rarely runs on its own:
+    without this, a 30-page request leaves about 1.4 GiB of RAM held until the next one.
+    It runs after the response is sent, so it adds no latency, and in a worker thread,
+    because gc and malloc_trim are safe while the next request is being inferred.
+    """
+
+    def __init__(self, app, trim):
+        self.app = app
+        self.trim = trim
+
+    async def __call__(self, scope, receive, send):
+        await self.app(scope, receive, send)
+        if scope["type"] == "http" and scope.get("method") == "POST":
+            await asyncio.get_running_loop().run_in_executor(None, self.trim)
+
+
+def _post_response_trim():
+    malloc_trim = _load_malloc_trim()
+
+    def trim():
+        gc.collect()
+        if malloc_trim is not None:
+            malloc_trim(0)
+
+    return trim
+
+
 def _env_int(name: str, default: int) -> int:
     value = os.environ.get(name, "").strip()
     return int(value) if value else default
@@ -156,7 +227,11 @@ def main() -> None:
     _apply_page_limit(config, max_pages)
     log.info("max PDF pages per request: %s", max_pages if max_pages > 0 else "unlimited")
 
+    if _env_flag("OCR_RELEASE_MEMORY", True):
+        _patch_worker_references()
     app = create_pipeline_app(pipeline, config)
+    if _env_flag("OCR_RELEASE_MEMORY", True):
+        app.add_middleware(_TrimAfterResponse, trim=_post_response_trim())
     run_server(app, host=args.host, port=args.port)
 
 
