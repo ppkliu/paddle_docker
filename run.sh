@@ -7,8 +7,11 @@
 #   ./run.sh logs             # 追蹤 log
 #   ./run.sh status           # 狀態
 #   ./run.sh test [檔案]      # 發送 OCR 測試請求；不給檔案時在容器內產生一份測試 PDF
-#   ./run.sh ocr <檔案>       # OCR 指定的 PDF / 圖片，輸出完整 JSON
+#   ./run.sh ocr <檔案>       # OCR 指定的 PDF / 圖片，輸出完整 JSON（文字、分數、座標）
+# 環境變數:
+#   OCR_VISUALIZE=1           # 回應附上視覺化圖片（預設不附，10 頁 PDF 可達約 28 MB）
 set -euo pipefail
+CALLER_PWD="$PWD"             # 相對路徑的檔案參數以呼叫時的目錄為準
 cd "$(dirname "$0")"
 
 if [[ -f .env ]]; then
@@ -21,14 +24,16 @@ URL="http://localhost:${PORT}"
 # 把檔案包成 PaddleX serving 的 JSON 請求：{"file": base64, "fileType": 0=PDF / 1=圖片}
 # 用 --data @檔案，避免大檔 base64 超過命令列長度上限
 post_file() {
-  local file="$1" ftype req rc=0
+  local file="$1" ftype req rc=0 visualize=false
+  [[ "$file" == /* ]] || file="${CALLER_PWD}/${file}"
+  [[ "${OCR_VISUALIZE:-0}" == 1 ]] && visualize=true
   [[ -f "$file" ]] || { echo "找不到檔案: $file" >&2; return 1; }
   case "${file,,}" in
     *.pdf) ftype=0 ;;
     *)     ftype=1 ;;
   esac
   req=$(mktemp)
-  printf '{"fileType":%d,"file":"' "$ftype" > "$req"
+  printf '{"fileType":%d,"visualize":%s,"file":"' "$ftype" "$visualize" > "$req"
   base64 -w0 "$file" >> "$req"
   printf '"}' >> "$req"
   curl -fsS -X POST "${URL}/ocr" -H 'Content-Type: application/json' --data-binary "@${req}" || rc=$?
@@ -84,7 +89,7 @@ case "${1:-start}" in
     TEST_FILE="${2:-}"
     if [[ -z "$TEST_FILE" ]]; then
       # 容器內有 Pillow，用它產生 2 頁測試 PDF，host 不需要裝 Python 套件
-      TEST_FILE="./data/paddleocr_test.pdf"
+      TEST_FILE="${PWD}/data/paddleocr_test.pdf"
       mkdir -p data
       docker exec paddleocr python3 -c '
 from PIL import Image, ImageDraw, ImageFont
