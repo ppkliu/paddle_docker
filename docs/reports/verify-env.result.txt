@@ -1,0 +1,14 @@
+=== PaddlePaddle GPU wheel 各 CUDA 版本 (stable) ===
+--- cu130 ---
+--- cu129 ---
+--- cu126 ---
+--- cu123 ---
+--- cu122 ---
+=== PaddleOCR latest (PyPI) ===
+version: 3.8.0
+requires_python: >=3.9
+=== nvidia/cuda base image 是否存在 ===
+13.0.0-cudnn9-runtime-ubuntu24.04 -> 000
+12.9.1-cudnn9-runtime-ubuntu24.04 -> 000
+12.9.0-cudnn9-runtime-ubuntu24.04 -> 000
+12.6.3-cudnn9-runtime-ubuntu24.04 -> 000

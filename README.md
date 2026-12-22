@@ -1,0 +1,152 @@
+# PaddleOCR Docker (GPU)
+
+PaddleOCR 3.8 + PaddlePaddle 3.2 GPU 版，Ubuntu 24.04 + CUDA 12.6.3。
+以 PaddleX 的 OCR pipeline 提供 HTTP 服務，可直接處理 PDF（逐頁）與圖片。
+
+其他文件（設定審查、driver 升級程序、驗證紀錄）見 [docs/](docs/README.md)。
+
+> 容器內的 CUDA 版本不可超過 host driver 支援的上限（`nvidia-smi` 右上角的 `CUDA Version`）。
+> 預設 12.6.3 需要 driver ≥ 550.x；driver 較新時可改 `.env` 的 `CUDA_VERSION` 與 `PADDLE_CU_INDEX`（見「CUDA 版本對照」）。
+
+## 前置條件（GPU 主機）
+
+| 項目 | 要求 |
+|------|------|
+| NVIDIA Driver | ≥ 550.x（CUDA 12.6）；若要用 CUDA 13 需 ≥ 580.x |
+| Docker | ≥ 24.0 + `docker compose` v2 |
+| NVIDIA Container Toolkit | 已安裝並啟用 |
+| GPU | 至少 1 張 NVIDIA GPU（預設 OCR 模型約需 1.5 GB VRAM） |
+| 網路 | build 需連外網（pip）；第一次啟動要下載模型，離線主機見「模型快取」 |
+
+### 驗證 host 環境
+
+```bash
+nvidia-smi                          # driver 版本
+docker run --rm --gpus all nvidia/cuda:12.6.3-base-ubuntu24.04 nvidia-smi
+bash verify-env.sh                  # wheel / base image 是否存在（需外網）
+```
+
+## 快速開始
+
+```bash
+cp .env.example .env                # 依實際環境調整
+./build.sh                          # 建置 image
+./run.sh start                      # 啟動（第一次會下載模型）
+./run.sh status                     # 確認健康
+./run.sh test                       # 產生 2 頁測試 PDF 並 OCR
+./run.sh test path/to/file.pdf      # 用自己的 PDF 測試，印出每頁文字
+./run.sh ocr  path/to/file.pdf      # 輸出完整 JSON
+```
+
+## 在 GPU 主機上部署
+
+```bash
+# 1. 將整個專案目錄傳到 remote server（或 git clone）
+scp -r paddle_docker/ <user>@<host>:<部署目錄>/
+
+# 2. SSH 到 GPU 主機
+ssh <user>@<host>
+cd <部署目錄>/paddle_docker
+
+# 3. 確認 GPU 可用
+nvidia-smi
+docker run --rm --gpus all nvidia/cuda:12.6.3-base-ubuntu24.04 nvidia-smi
+
+# 4. 建置 + 啟動
+cp .env.example .env
+./build.sh
+./run.sh start
+./run.sh status
+```
+
+## API
+
+服務由 `paddlex --serve --pipeline OCR` 提供。
+
+| 端點 | 方法 | 說明 |
+|------|------|------|
+| `/health` | GET | 健康檢查 |
+| `/ocr` | POST | OCR 識別，**JSON** 請求（不是 multipart） |
+
+請求格式：
+
+```json
+{"file": "<base64 內容或 URL>", "fileType": 0}
+```
+
+- `fileType`：`0` = PDF、`1` = 圖片；省略時依 URL 副檔名判斷
+- 其他可選參數：`useDocOrientationClassify`、`useDocUnwarping`、`useTextlineOrientation`、
+  `textDetLimitSideLen`、`textRecScoreThresh`、`visualize` 等
+- 回應：`result.ocrResults[]` 每頁一筆，文字在 `prunedResult.rec_texts`，框在 `prunedResult.rec_boxes`
+
+```bash
+B64=$(base64 -w0 sample.pdf)
+curl -fsS -X POST http://localhost:8866/ocr \
+  -H 'Content-Type: application/json' \
+  -d "{\"file\":\"${B64}\",\"fileType\":0}"
+```
+
+大檔請把 JSON 寫進檔案再用 `--data-binary @req.json`（`run.sh` 就是這樣做的），避免超過命令列長度上限。
+
+## 模型快取
+
+模型下載到容器內 `/models`（`PADDLE_PDX_CACHE_HOME`），掛載自 host 的 `PADDLEOCR_MODELS_DIR`（預設 `./models`），
+重建容器不會重新下載。
+
+離線 / 內網主機：
+1. 在可連網的機器上 `./run.sh start` 一次，等模型下載完成
+2. 把 `./models/` 整個複製到目標主機的 `PADDLEOCR_MODELS_DIR`
+3. 目標主機 `.env` 設 `PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True`（要啟用檢查時必須**留空**，寫 `False` 也會被當成 true）
+
+## CUDA 版本對照
+
+| Host Driver | `CUDA_VERSION` | `CUDNN_TAG` | `UBUNTU_VERSION` | `PADDLE_CU_INDEX` |
+|-------------|----------------|-------------|------------------|-------------------|
+| 535.x       | 12.3.2         | cudnn9      | 22.04            | cu123             |
+| 550.x / 560.x | 12.6.3       | cudnn       | 24.04            | cu126             |
+| 575.x+      | 12.9.1         | cudnn       | 24.04            | cu129             |
+| 580.x+      | 13.0.2         | cudnn       | 24.04            | cu130             |
+
+`CUDA_VERSION` 必須寫完整三段（`12.6` 會找不到 base image）。
+2026-12 查官方索引：cu126 有 Paddle 3.0.0–3.3.x；cu129、cu130 有 3.3.x / 3.4.0。
+
+## 多 GPU 自動挑選
+
+容器啟動時 `select-gpu.sh`（entrypoint）會用 `nvidia-smi` 查詢所有卡
+（採樣 3 次取平均，降低 util 快照噪聲），用**加權分數**挑最合適的一張：
+
+```
+分數 = W_MEM × (mem_used / mem_total) + W_UTIL × (util / 100)
+```
+
+- **記憶體項**防 OOM（VRAM 不夠直接炸掉）
+- **利用率項**防算力爭用（SM 被別的工作佔走，推論變慢）
+- 挑分數最低的卡，設 `CUDA_VISIBLE_DEVICES` 後再啟動服務（容器內一律是 `gpu:0`）
+
+```
+[select-gpu] 偵測到 4 張 GPU（採樣 3 次，權重 mem=50/util=50）:
+[select-gpu]   GPU 0: mem 22938/24576 MiB (93%), util 100%, score 9650
+[select-gpu]   GPU 1: mem 1204/24576 MiB (4%), util 3%, score 350
+[select-gpu]   GPU 2: mem 13516/24576 MiB (54%), util 67%, score 6050
+[select-gpu]   GPU 3: mem 890/24576 MiB (3%), util 0%, score 150
+[select-gpu] ✓ 挑選 GPU 3（score 150）
+```
+
+| 環境變數 | 預設 | 行為 |
+|----------|------|------|
+| `PADDLE_GPU_INDEX` | 留空 | 自動加權挑選；設 `2` 則強制用 GPU 2 |
+| `PADDLE_GPU_ALL` | `0` | `1` = 不限制，暴露所有卡（serving 仍只用第一張） |
+| `PADDLE_GPU_WEIGHT_MEM` | `50` | 記憶體權重（怕 OOM 調高，如 70） |
+| `PADDLE_GPU_WEIGHT_UTIL` | `50` | 利用率權重（怕慢調高，如 70）；`0` = 純記憶體規則 |
+| `PADDLE_GPU_SAMPLES` | `3` | 採樣次數（每次間隔 1 秒） |
+
+> 挑選只發生在**容器啟動時**。若之後其他任務佔滿該卡，需 `./run.sh restart`
+> 重新挑選。挑中的卡若已用 ≥ 90% 記憶體會印警告。
+
+## 除錯
+
+```bash
+./run.sh logs                       # 即時 log（含模型下載進度）
+docker exec -it paddleocr bash      # 進入容器
+docker exec paddleocr python3 -c "import paddle; paddle.utils.run_check()"
+```
