@@ -1,9 +1,12 @@
 ARG CUDA_VERSION=12.6.3
 ARG UBUNTU_VERSION=24.04
-# NVIDIA 新版 tag 用 "cudnn"（不帶主版本號），舊版（如 12.3.2 / ubuntu22.04）是 "cudnn9"。
+# base image 種類。預設 base：只有 CUDA runtime 與 GPU 環境變數（約 0.2 GB）。
+# paddlepaddle-gpu（cu126 起）的 wheel 會用 pip 帶進自己要的 cuBLAS / cuDNN 等函式庫，
+# 實測執行時只載入 pip 那份，cudnn-runtime 內建的約 3 GB CUDA / cuDNN 完全沒用到。
+# 若某個 Paddle 版本的 wheel 沒有帶 nvidia-* 套件，改用 cudnn-runtime（CUDA 12.3.2 是 cudnn9-runtime）。
 # CUDA 版本必須寫完整三段。
-ARG CUDNN_TAG=cudnn
-FROM nvidia/cuda:${CUDA_VERSION}-${CUDNN_TAG}-runtime-ubuntu${UBUNTU_VERSION}
+ARG BASE_FLAVOR=base
+FROM nvidia/cuda:${CUDA_VERSION}-${BASE_FLAVOR}-ubuntu${UBUNTU_VERSION}
 
 ARG CUDA_VERSION
 LABEL description="PaddleOCR GPU serving (PaddleX OCR pipeline, CUDA ${CUDA_VERSION})"
@@ -28,13 +31,28 @@ ENV PATH=/opt/venv/bin:$PATH
 ARG PADDLE_VERSION=3.2.2
 ARG PADDLEOCR_VERSION=3.8.0
 ARG PADDLE_CU_INDEX=cu126
+ARG BASE_FLAVOR
+# 1 = 刪掉 OCR 推論不會載入的函式庫（約 1.7 GB）：多卡通訊 NCCL、FFT、稀疏矩陣、
+# profiler、GPUDirect Storage，以及 Paddle 的 FlashAttention。必須和 pip install 在同一層，
+# 刪除才會讓 image 變小。若日後換模型或 Paddle 版本後出現找不到 .so 的錯誤，設 0 重建。
+ARG PRUNE_UNUSED_LIBS=1
 
 RUN pip install --upgrade pip setuptools wheel && \
     pip install \
         "paddlepaddle-gpu==${PADDLE_VERSION}" \
         -i "https://www.paddlepaddle.org.cn/packages/stable/${PADDLE_CU_INDEX}/" && \
     pip install "paddleocr==${PADDLEOCR_VERSION}" && \
-    paddlex --install serving -y
+    paddlex --install serving -y && \
+    SP="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" && \
+    if [ "${BASE_FLAVOR}" = "base" ] && [ ! -d "${SP}/nvidia/cudnn" ]; then \
+        echo "ERROR: paddlepaddle-gpu ${PADDLE_VERSION} (${PADDLE_CU_INDEX}) 沒有帶 nvidia-cudnn，BASE_FLAVOR=base 無法執行；改用 cudnn-runtime" >&2; \
+        exit 1; \
+    fi && \
+    if [ "${PRUNE_UNUSED_LIBS}" = "1" ]; then \
+        rm -rf "${SP}/nvidia/nccl" "${SP}/nvidia/cufft" "${SP}/nvidia/cuda_cupti" \
+               "${SP}/nvidia/cufile" "${SP}/cusparselt" \
+               "${SP}"/paddle/libs/libflashattn*.so "${SP}/paddle/libs/libflashmaskv2.so" ; \
+    fi
 
 # 模型快取（掛 volume 保存，避免每次重建容器都重新下載）
 ENV PADDLE_PDX_CACHE_HOME=/models

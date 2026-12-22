@@ -13,7 +13,8 @@ if [[ -f .env ]]; then
 fi
 
 CUDA_VERSION="${CUDA_VERSION:-12.6.3}"
-CUDNN_TAG="${CUDNN_TAG:-cudnn}"
+BASE_FLAVOR="${BASE_FLAVOR:-base}"
+PRUNE_UNUSED_LIBS="${PRUNE_UNUSED_LIBS:-1}"
 UBUNTU_VERSION="${UBUNTU_VERSION:-24.04}"
 PADDLE_VERSION="${PADDLE_VERSION:-3.2.2}"
 PADDLEOCR_VERSION="${PADDLEOCR_VERSION:-3.8.0}"
@@ -52,7 +53,8 @@ if [[ "${1:-}" == "--no-cache" ]]; then
 fi
 
 echo "=== Building PaddleOCR image ==="
-echo "  Base:         nvidia/cuda:${CUDA_VERSION}-${CUDNN_TAG}-runtime-ubuntu${UBUNTU_VERSION}"
+echo "  Base:         nvidia/cuda:${CUDA_VERSION}-${BASE_FLAVOR}-ubuntu${UBUNTU_VERSION}"
+echo "  Prune libs:   ${PRUNE_UNUSED_LIBS}"
 echo "  PaddlePaddle: ${PADDLE_VERSION} (${PADDLE_CU_INDEX})"
 echo "  PaddleOCR:    ${PADDLEOCR_VERSION}"
 echo ""
@@ -60,7 +62,8 @@ echo ""
 docker build \
   "${NO_CACHE_FLAG[@]}" \
   --build-arg CUDA_VERSION="${CUDA_VERSION}" \
-  --build-arg CUDNN_TAG="${CUDNN_TAG}" \
+  --build-arg BASE_FLAVOR="${BASE_FLAVOR}" \
+  --build-arg PRUNE_UNUSED_LIBS="${PRUNE_UNUSED_LIBS}" \
   --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
   --build-arg PADDLE_VERSION="${PADDLE_VERSION}" \
   --build-arg PADDLEOCR_VERSION="${PADDLEOCR_VERSION}" \

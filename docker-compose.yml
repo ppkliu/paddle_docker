@@ -4,7 +4,8 @@ services:
       context: .
       args:
         CUDA_VERSION: ${CUDA_VERSION:-12.6.3}
-        CUDNN_TAG: ${CUDNN_TAG:-cudnn}
+        BASE_FLAVOR: ${BASE_FLAVOR:-base}
+        PRUNE_UNUSED_LIBS: ${PRUNE_UNUSED_LIBS:-1}
         UBUNTU_VERSION: ${UBUNTU_VERSION:-24.04}
         PADDLE_VERSION: ${PADDLE_VERSION:-3.2.2}
         PADDLEOCR_VERSION: ${PADDLEOCR_VERSION:-3.8.0}

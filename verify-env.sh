@@ -23,7 +23,7 @@ curl -fsS --max-time 15 https://pypi.org/pypi/paddleocr/json 2>/dev/null \
   || echo "(無法取得)"
 
 echo "=== nvidia/cuda base image 是否存在（200 = 存在）==="
-for t in 13.0.0-cudnn-runtime-ubuntu24.04 12.9.1-cudnn-runtime-ubuntu24.04 12.6.3-cudnn-runtime-ubuntu24.04; do
+for t in 13.0.2-base-ubuntu24.04 12.9.1-base-ubuntu24.04 12.6.3-base-ubuntu24.04 12.6.3-cudnn-runtime-ubuntu24.04; do
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://hub.docker.com/v2/repositories/nvidia/cuda/tags/$t")
   echo "$t -> $code"
 done
