@@ -46,6 +46,13 @@ WORKDIR /app
 COPY select-gpu.sh /usr/local/bin/select-gpu.sh
 RUN chmod +x /usr/local/bin/select-gpu.sh
 
+# serving 進入點（PaddleX serving + 每個請求後回收 GPU 記憶體）與預設 pipeline 設定。
+# config/ 也由 compose 掛載，改設定不必重建 image。
+COPY server/ /app/server/
+COPY config/ /app/config/
+ENV OCR_PIPELINE_CONFIG=/app/config/OCR.yaml \
+    OCR_RELEASE_MEMORY=1
+
 # OCR serving port
 EXPOSE 8866
 
@@ -54,6 +61,6 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=600s --retries=3 \
     CMD curl -fsS http://localhost:8866/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/select-gpu.sh"]
-# PaddleOCR 3.x 的 HTTP 服務由 PaddleX 提供（paddleocr CLI 沒有 --serve）。
+# PaddleOCR 3.x 的 HTTP 服務由 PaddleX 提供（paddleocr CLI 沒有 --serve），server/serve.py 包了一層。
 # select-gpu.sh 已用 CUDA_VISIBLE_DEVICES 限定單卡，容器內永遠是 gpu:0。
-CMD ["paddlex", "--serve", "--pipeline", "OCR", "--device", "gpu:0", "--host", "0.0.0.0", "--port", "8866"]
+CMD ["python3", "/app/server/serve.py", "--device", "gpu:0", "--host", "0.0.0.0", "--port", "8866"]

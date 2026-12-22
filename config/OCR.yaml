@@ -1,0 +1,59 @@
+# PaddleX OCR pipeline 設定（服務端預設值）
+# 由 `paddlex --get_pipeline_config OCR` 匯出後調整。
+# compose 會把 ./config 掛到容器 /app/config，修改後 ./run.sh restart 即生效，不需重建 image。
+#
+# 注意：use_* 開關同時決定「模型載不載入」與「請求的預設值」。
+# 設為 False 的功能，請求即使帶 true 也會回錯誤（模型沒有載入）。
+
+pipeline_name: OCR
+
+text_type: general
+
+use_doc_preprocessor: True
+# 單行文字方向（0° / 180°）；成本低，保留以處理倒置的行
+use_textline_orientation: True
+
+SubPipelines:
+  DocPreprocessor:
+    pipeline_name: doc_preprocessor
+    # 整頁方向判斷；成本低，保留以處理掃描時放反的頁面
+    use_doc_orientation_classify: True
+    # 文件展平（UVDoc）：只對手機翻拍的彎曲頁面有用，最慢、最吃記憶體，預設不載入。
+    # 需要時改成 True 並 ./run.sh restart。
+    use_doc_unwarping: False
+    SubModules:
+      DocOrientationClassify:
+        module_name: doc_text_orientation
+        model_name: PP-LCNet_x1_0_doc_ori
+        model_dir: null
+      DocUnwarping:
+        module_name: image_unwarping
+        model_name: UVDoc
+        model_dir: null
+
+SubModules:
+  TextDetection:
+    module_name: text_detection
+    model_name: PP-OCRv6_medium_det
+    model_dir: null
+    # 原預設 limit_type=min / limit_side_len=64：大圖不縮小，整張進偵測模型，慢且吃 VRAM。
+    # 改為最長邊上限 1600：10 頁 A4 實測快約 8 倍，VRAM 峰值也明顯下降。
+    # 很小的字（註腳）漏偵測時，可調高到 2000–2560。
+    limit_side_len: 1600
+    limit_type: max
+    max_side_limit: 4000
+    thresh: 0.3
+    box_thresh: 0.6
+    unclip_ratio: 1.5
+  TextLineOrientation:
+    module_name: textline_orientation
+    model_name: PP-LCNet_x1_0_textline_ori
+    model_dir: null
+    batch_size: 6
+  TextRecognition:
+    module_name: text_recognition
+    model_name: PP-OCRv6_medium_rec
+    model_dir: null
+    # 一次辨識幾行；調小可降低 VRAM 峰值，但會變慢
+    batch_size: 6
+    score_thresh: 0.0

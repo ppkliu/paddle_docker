@@ -24,6 +24,8 @@ services:
       - ./data:/app/data
       # 模型快取（容器內 PADDLE_PDX_CACHE_HOME=/models）；內網主機可預先放好模型
       - ${PADDLEOCR_MODELS_DIR:-./models}:/models
+      # 服務端 pipeline 預設（偵測尺寸、要載入哪些模型）；改完 ./run.sh restart
+      - ./config:/app/config:ro
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
       # GPU 挑選（select-gpu.sh）:
@@ -40,6 +42,12 @@ services:
       - PADDLE_PDX_MODEL_SOURCE=${PADDLE_PDX_MODEL_SOURCE:-huggingface}
       # PaddleX 把任何非空字串（包括 "False"）都當成 true，關閉時必須留空
       - PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=${PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK:-}
+      # pipeline 設定：容器內 yaml 路徑，或 PaddleX 內建名稱 OCR（官方原始預設）
+      - OCR_PIPELINE_CONFIG=${OCR_PIPELINE_CONFIG:-/app/config/OCR.yaml}
+      # 每個請求後歸還 GPU 記憶體（1 = 開，0 = 關）
+      - OCR_RELEASE_MEMORY=${OCR_RELEASE_MEMORY:-1}
+      # PDF 渲染倍率（PaddleX 預設 2.0）；調低可降 RAM / VRAM，但小字辨識率會下降
+      - PADDLE_PDX_PDF_RENDER_SCALE=${PADDLE_PDX_PDF_RENDER_SCALE:-2.0}
     restart: unless-stopped
     logging:
       driver: json-file
