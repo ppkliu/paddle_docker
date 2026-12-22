@@ -1,0 +1,10 @@
+# build context 只需要 Dockerfile 用到的檔案：select-gpu.sh、server/、config/
+.git
+.env
+.env.*
+data/
+models/
+bak/
+docs/
+**/__pycache__
+*.pyc

@@ -9,3 +9,7 @@ models/
 
 # 搬移 / 備份區
 bak/
+
+# Python 快取
+__pycache__/
+*.pyc
