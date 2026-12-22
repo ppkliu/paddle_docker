@@ -3,7 +3,11 @@
 PaddleOCR 3.8 + PaddlePaddle 3.2 GPU 版，Ubuntu 24.04 + CUDA 12.6.3。
 以 PaddleX 的 OCR pipeline 提供 HTTP 服務，可直接處理 PDF（逐頁）與圖片。
 
-其他文件（設定審查、driver 升級程序、驗證紀錄）見 [docs/](docs/README.md)。
+- 使用方式、API 參數、效能調校：[docs/usage/API_USAGE.md](docs/usage/API_USAGE.md)
+- 遠端部署、重建、離線搬運、回退：[docs/ops/REMOTE_DEPLOY.md](docs/ops/REMOTE_DEPLOY.md)
+- 資源用量實測：[docs/reports/RESOURCE_USAGE.md](docs/reports/RESOURCE_USAGE.md)
+- 記憶體調校、多文件併發設計：[docs/analysis/](docs/analysis/)
+- 全部文件索引：[docs/README.md](docs/README.md)
 
 > 容器內的 CUDA 版本不可超過 host driver 支援的上限（`nvidia-smi` 右上角的 `CUDA Version`）。
 > 預設 12.6.3 需要 driver ≥ 550.x；driver 較新時可改 `.env` 的 `CUDA_VERSION` 與 `PADDLE_CU_INDEX`（見「CUDA 版本對照」）。
@@ -61,7 +65,7 @@ cp .env.example .env
 
 ## API
 
-服務由 `paddlex --serve --pipeline OCR` 提供。
+服務由 `server/serve.py` 提供（PaddleX serving，加上每個請求後的記憶體回收）。完整說明見 [docs/usage/API_USAGE.md](docs/usage/API_USAGE.md)。
 
 | 端點 | 方法 | 說明 |
 |------|------|------|
@@ -71,10 +75,11 @@ cp .env.example .env
 請求格式：
 
 ```json
-{"file": "<base64 內容或 URL>", "fileType": 0}
+{"file": "<base64 內容或 URL>", "fileType": 0, "visualize": false}
 ```
 
 - `fileType`：`0` = PDF、`1` = 圖片；省略時依 URL 副檔名判斷
+- `visualize`：服務端預設會附上視覺化圖片（每頁 3 張 base64），只要文字時請帶 `false`
 - 其他可選參數：`useDocOrientationClassify`、`useDocUnwarping`、`useTextlineOrientation`、
   `textDetLimitSideLen`、`textRecScoreThresh`、`visualize` 等
 - 回應：`result.ocrResults[]` 每頁一筆，文字在 `prunedResult.rec_texts`，框在 `prunedResult.rec_boxes`
@@ -83,10 +88,22 @@ cp .env.example .env
 B64=$(base64 -w0 sample.pdf)
 curl -fsS -X POST http://localhost:8866/ocr \
   -H 'Content-Type: application/json' \
-  -d "{\"file\":\"${B64}\",\"fileType\":0}"
+  -d "{\"file\":\"${B64}\",\"fileType\":0,\"visualize\":false}"
 ```
 
 大檔請把 JSON 寫進檔案再用 `--data-binary @req.json`（`run.sh` 就是這樣做的），避免超過命令列長度上限。
+
+## 服務設定
+
+| 位置 | 內容 | 生效方式 |
+|------|------|----------|
+| `config/OCR.yaml` | pipeline 預設：偵測縮放（最長邊 1600）、要載入哪些模型（預設不載入 UVDoc 展平） | `./run.sh restart` |
+| `.env` 的 `OCR_PIPELINE_CONFIG` | 改用其他 yaml；設 `OCR` 會回到 PaddleX 官方原始預設 | `./run.sh restart` |
+| `.env` 的 `OCR_RELEASE_MEMORY` | `1`（預設）每個請求後歸還 VRAM 與 RAM；`0` 關閉 | `./run.sh restart` |
+| `.env` 的 `PADDLE_PDX_PDF_RENDER_SCALE` | PDF 渲染倍率，預設 `2.0`；調低可省 RAM，但小字辨識率會下降 | `./run.sh restart` |
+
+相對官方預設，現行設定讓 10 頁 A4 快約 7 倍、VRAM 峰值降 63%，處理完後 VRAM 會回落到約 0.5 GB。
+數據見 [docs/reports/RESOURCE_USAGE.md](docs/reports/RESOURCE_USAGE.md)，原理見 [docs/analysis/MEMORY_TUNING.md](docs/analysis/MEMORY_TUNING.md)。
 
 ## 模型快取
 

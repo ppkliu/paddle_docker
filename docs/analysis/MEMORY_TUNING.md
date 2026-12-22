@@ -1,0 +1,81 @@
+# 記憶體分析：降低峰值與改善回收
+
+> 日期：2026-12-22。數據來自 4 GB VRAM 筆電級 GPU 的 A/B 實測，完整數字見
+> [../reports/RESOURCE_USAGE.md](../reports/RESOURCE_USAGE.md) 第 5 節。
+
+## 1. 記憶體花在哪裡
+
+一個 PDF 請求的流程與各階段的記憶體：
+
+```
+JSON body（base64，檔案的 1.33 倍）
+  → 解碼 → pypdfium2 逐頁渲染成影像（預設 2 倍，A4 約 3300×4700×3 ≈ 46 MB / 頁）   ← RAM
+  → [整頁方向判斷] → [UVDoc 展平] → 文字偵測 → [單行方向] → 文字辨識（每批 6 行）    ← VRAM
+  → 結果 JSON（含 3 張視覺化圖，若 visualize=true）                                ← RAM
+```
+
+| 主要消耗 | 決定因素 |
+|----------|----------|
+| VRAM 峰值 | **送進偵測模型的影像尺寸**（官方預設不縮小大圖）、UVDoc、辨識 batch size |
+| RAM 峰值 | 渲染倍率 × 頁數（整份 PDF 的頁面影像同時留在記憶體）、視覺化圖片、base64 請求本體 |
+| VRAM 不回落 | Paddle 的 allocator 會快取釋放的區塊（auto_growth 策略），不還給驅動 |
+| RAM 不回落 | glibc malloc 保留釋放的 heap 頁，Python / numpy 的大陣列釋放後 RSS 不降 |
+
+## 2. 降低峰值的方法
+
+已依效果排序。「已採用」表示已經寫進 `config/OCR.yaml` 或 compose 預設。
+
+| 方法 | VRAM 峰值 | RAM 峰值 | 速度 | 代價 | 狀態 |
+|------|-----------|----------|------|------|------|
+| 偵測縮放改 `limit_type: max`、`limit_side_len: 1600` | 3945 → 1457 MiB（**-63%**） | 3.57 → 2.5 GiB | 154 → 約 20 秒 | 很小的字可能漏偵測 | 已採用 |
+| 不載入 UVDoc（`use_doc_unwarping: False`） | 少一個模型與它的中間張量 | 少一份展平後的頁面影像 | 更快 | 不能處理彎曲翻拍頁 | 已採用 |
+| 請求帶 `visualize: false` | — | 每頁少 3 張大圖 | 回應從數十 MB 降到 KB 級 | 沒有標註圖 | `run.sh` 已預設；其他 client 要自己帶 |
+| 渲染倍率 `PADDLE_PDX_PDF_RENDER_SCALE=1.5` | 不變（偵測已限尺寸） | 2.04 → 1.75 GiB（約 -15%） | 相近 | 小字的辨識裁切變模糊 | 未採用，可在 `.env` 開 |
+| 辨識 `batch_size` 6 → 2 | 小幅下降 | — | 變慢 | — | 未實測 |
+| 改用 mobile 模型（`PP-OCRv6_mobile_*`） | 明顯下降 | 下降 | 更快 | 準確率較低 | 未實測，需先用自己的文件驗證準確率 |
+| 大 PDF 在 client 端切成每份 N 頁送出 | 不變 | 與 N 成正比，而非與總頁數成正比 | 總時間相近 | client 要合併結果 | 建議做法，見併發設計 |
+
+**RAM 峰值的另一半來自頁數**：PaddleX 會把整份 PDF 的結果收集完才回應，頁數越多，
+同時留在記憶體裡的頁面影像越多。所以限制「單一請求的頁數」，比調任何單一參數都有效，
+這也是 [CONCURRENCY_DESIGN.md](CONCURRENCY_DESIGN.md) 建議按頁切分的原因之一。
+
+## 3. 改善回收：已實作的機制
+
+`server/serve.py` 包住 PaddleX serving，在 pipeline 的 `predict` 結束時（`finally`，
+成功或失敗都會執行）依序呼叫：
+
+1. 每個 Paddle Inference predictor 的 `try_shrink_memory()`：釋放 predictor 的記憶體池
+2. `gc.collect()`：回收 Python 循環參照
+3. `paddle.device.cuda.empty_cache()`：把 allocator 快取的空閒 VRAM 還給驅動
+4. glibc `malloc_trim(0)`：把空閒的 heap 頁還給作業系統
+
+它跑在 PaddleX serving 的**單一 worker thread** 裡，排在推論呼叫之後，不會和下一個推論重疊。
+
+| 實測（10 頁 A4，新設定） | 未回收 | 回收 VRAM | 再加 malloc_trim |
+|--------------------------|--------|-----------|------------------|
+| 處理完後 VRAM | 1457 MiB | **459 MiB** | 459 MiB |
+| 處理完後 RAM | 2.01 GiB | 1.85 GiB | **1.44 GiB** |
+| 第二次請求耗時 | 17.8 秒 | 20.6 秒 | 18.6 秒 |
+
+- 回收後下個請求要重新向驅動配置記憶體，但實測耗時差異落在量測誤差內。
+- 459 MiB 是模型權重與 CUDA context，屬於常駐用量，無法再回收。
+- `OCR_RELEASE_MEMORY=0` 可關閉回收，例如需要極低延遲、而且這張卡是服務獨占時。
+
+## 4. 其他可用、但沒有採用的手段
+
+| 手段 | 說明 | 為何沒有採用 |
+|------|------|--------------|
+| `FLAGS_gpu_memory_limit_mb=<N>` | Paddle 的 VRAM 硬上限，超過時直接 OOM | 只能防止服務吃掉共用 GPU，不會降低需求；會把「慢」變成「失敗」。共用主機可考慮設成實測峰值 × 1.5 |
+| 定期重啟容器 | 徹底清掉碎片化 | 有回收機制後已不必要；需要時可用排程 `./run.sh restart`（會中斷進行中的請求） |
+| `MALLOC_ARENA_MAX=2` | 減少多執行緒造成的 glibc arena 數量 | 推論只在單一 thread 跑，效益有限；可作為 RAM 仍偏高時的下一步 |
+| `PADDLE_PDX_SERVING_SERIAL_PIPELINE_CALLS=False` | 讓多個請求在同一程序內並行 | PaddleX 原始碼註明這是為了繞過 Paddle Inference 的 bug 才序列化，關掉有穩定性風險，而且並行會讓峰值相加 |
+
+## 5. 容量估算
+
+以新設定、未限制頁數估算，一個服務程序需要：
+
+- VRAM：常駐約 0.5 GB，處理中峰值約 1.5 GB（A4、限制偵測尺寸後與頁數關係不大）
+- RAM：常駐約 0.6–1.4 GB，峰值約 2–2.5 GB（隨單一請求的頁數增加）
+
+伺服器 GPU 的實際峰值可能不同（cuDNN workspace、kernel 選擇不同），部署到目標主機後請用
+[RESOURCE_USAGE.md](../reports/RESOURCE_USAGE.md) 第 4 節的方法重測。
