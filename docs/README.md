@@ -12,6 +12,7 @@
 | | [verify-env.result.txt](reports/verify-env.result.txt) | `verify-env.sh` 某次的輸出。該主機無外網，結果不能當作驗證依據 |
 | `analysis/` 分析與設計 | [MEMORY_TUNING.md](analysis/MEMORY_TUNING.md) | 記憶體花在哪裡、降低峰值的方法、已實作的回收機制、容量估算 |
 | | [CONCURRENCY_DESIGN.md](analysis/CONCURRENCY_DESIGN.md) | 多文件併發處理：頁數與記憶體實測、大檔落地與 429 准入、記憶體預算式佇列（尚未實作） |
+| | [PERFORMANCE.md](analysis/PERFORMANCE.md) | 各階段耗時（瓶頸是文字辨識）、加速選項實測、image 為什麼 10 GB 與瘦身到 5.7 GB、閒置記憶體 |
 | | [OCR_SERVICE_READINESS.md](analysis/OCR_SERVICE_READINESS.md) | 原始 Docker 設定能否啟動 PDF OCR 服務的審查（已修正，保留為紀錄） |
 
 建置與執行用的檔案（`Dockerfile`、`docker-compose.yml`、`.env.example`、`*.sh`、`server/`、`config/`）不在 docs 裡。

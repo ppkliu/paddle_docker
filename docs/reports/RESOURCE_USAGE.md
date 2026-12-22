@@ -14,7 +14,7 @@
 
 | 項目 | 大小 |
 |------|------|
-| image `paddleocr:latest` | 約 10.5 GB |
+| image `paddleocr:latest` | 約 5.7 GB（2026-12-23 瘦身前 10.5 GB，見 [../analysis/PERFORMANCE.md](../analysis/PERFORMANCE.md)） |
 | 模型快取 `./models`（5 個模型） | 約 200 MB |
 
 模型：`PP-LCNet_x1_0_doc_ori`、`UVDoc`、`PP-LCNet_x1_0_textline_ori`、`PP-OCRv6_medium_det`、`PP-OCRv6_medium_rec`
@@ -99,7 +99,8 @@ RAM 是容器用量（含第一次請求的暖機），量測雜訊約 ±0.2 GiB
 | 10 | 1.87–2.09 GiB | 1.64–1.84 GiB | 23–25 s | 2.4 |
 | 100 | 3.82 GiB | 3.30 GiB | 450 s | 4.5 |
 
-- RAM 峰值約為 1.7 GiB + 每頁 22 MiB；100 頁的請求處理完後 RAM 也降不回來
+- RAM 峰值約為 1.7 GiB + 每頁 22 MiB；100 頁的請求處理完後 RAM 也降不回來。
+  原因是 PaddleX 握著上一個請求的資料，已修正，見 [../analysis/MEMORY_TUNING.md](../analysis/MEMORY_TUNING.md) 3.1 節（此表是修正前量的）
 - 每頁速度在 5–10 頁最好，100 頁反而變慢
 - 量測時發現 PaddleX 服務預設只處理前 10 頁（12 頁的 PDF 回 10 頁、`errorCode: 0`），已由 `OCR_MAX_PAGES` 修正
 - 對佇列設計的影響見 [../analysis/CONCURRENCY_DESIGN.md](../analysis/CONCURRENCY_DESIGN.md)

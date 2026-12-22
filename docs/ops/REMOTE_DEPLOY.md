@@ -8,7 +8,7 @@
 nvidia-smi                                                   # 右上角 CUDA Version ≥ 12.6
 docker compose version                                       # compose v2
 docker run --rm --gpus all nvidia/cuda:12.6.3-base-ubuntu24.04 nvidia-smi   # Container Toolkit 正常
-df -h /var/lib/docker                                        # 至少 15 GB 可用（image 約 10.5 GB）
+df -h /var/lib/docker                                        # 至少 10 GB 可用（image 約 5.7 GB，重建時新舊兩份會並存）
 ```
 
 driver 低於 550 時，依 [../../README.md](../../README.md) 的「CUDA 版本對照」調整 `.env`。
@@ -61,7 +61,7 @@ diff <(grep -oE '^[A-Z_]+=' .env.example | sort) <(grep -oE '^[A-Z_]+=' .env | s
 ```bash
 ./build.sh
 ./run.sh start && ./run.sh test                # 順便把模型下載到 ./models
-docker save paddleocr:latest | gzip > paddleocr-image.tar.gz      # 原始 image 約 10.5 GB，壓縮後大小未實測
+docker save paddleocr:latest | gzip > paddleocr-image.tar.gz      # 原始 image 約 5.7 GB，壓縮後大小未實測
 tar czf paddleocr-models.tar.gz models/
 git bundle create paddle_docker.bundle --all                      # 或直接打包整個目錄
 ```
@@ -97,3 +97,7 @@ git checkout <上一個可用的 commit> -- docker-compose.yml .env.example   # 
 - **健康檢查寬限 600 秒**：第一次啟動下載模型期間，`docker ps` 會顯示 `starting`，屬正常現象。
 - **build 時下載中斷**：Paddle wheel 約 1.9 GB，網路不穩時 pip 會自動續傳；若整個 build 失敗，
   重跑 `./build.sh`，已完成的 layer 會走快取。
+- **`.env` 裡舊的 `CUDNN_TAG`**：2026-12-23 起改用 `BASE_FLAVOR`（預設 `base`），舊變數會被忽略，不影響建置。
+  build 時若出現「沒有帶 nvidia-cudnn」，表示這個 Paddle 版本要用 `BASE_FLAVOR=cudnn-runtime`。
+- **換模型或升級 Paddle 後出現 `cannot open shared object file`**：可能是被 `PRUNE_UNUSED_LIBS` 刪掉的函式庫
+  （NCCL、cuFFT、FlashAttention 等）被用到了。`.env` 設 `PRUNE_UNUSED_LIBS=0` 重建。

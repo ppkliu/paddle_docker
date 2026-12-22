@@ -106,6 +106,7 @@ curl -fsS -X POST http://localhost:8866/ocr \
 相對官方預設，現行設定讓 10 頁 A4 快約 7 倍、VRAM 峰值降 63%，處理完後 VRAM 會回落到約 0.5 GB。
 數據見 [docs/reports/RESOURCE_USAGE.md](docs/reports/RESOURCE_USAGE.md)，原理見 [docs/analysis/MEMORY_TUNING.md](docs/analysis/MEMORY_TUNING.md)。
 中文辨識的測試資料與評估方法見 [docs/usage/ZH_TESTING.md](docs/usage/ZH_TESTING.md)。
+要再加速（換 small 模型等）或了解瓶頸，見 [docs/analysis/PERFORMANCE.md](docs/analysis/PERFORMANCE.md)。
 
 ## 模型快取
 
@@ -119,12 +120,15 @@ curl -fsS -X POST http://localhost:8866/ocr \
 
 ## CUDA 版本對照
 
-| Host Driver | `CUDA_VERSION` | `CUDNN_TAG` | `UBUNTU_VERSION` | `PADDLE_CU_INDEX` |
-|-------------|----------------|-------------|------------------|-------------------|
-| 535.x       | 12.3.2         | cudnn9      | 22.04            | cu123             |
-| 550.x / 560.x | 12.6.3       | cudnn       | 24.04            | cu126             |
-| 575.x+      | 12.9.1         | cudnn       | 24.04            | cu129             |
-| 580.x+      | 13.0.2         | cudnn       | 24.04            | cu130             |
+| Host Driver | `CUDA_VERSION` | `BASE_FLAVOR` | `UBUNTU_VERSION` | `PADDLE_CU_INDEX` |
+|-------------|----------------|---------------|------------------|-------------------|
+| 535.x       | 12.3.2         | cudnn9-runtime | 22.04           | cu123             |
+| 550.x / 560.x | 12.6.3       | base（已驗證） | 24.04            | cu126             |
+| 575.x+      | 12.9.1         | base          | 24.04            | cu129             |
+| 580.x+      | 13.0.2         | base          | 24.04            | cu130             |
+
+`BASE_FLAVOR=base` 只在 cu126 實測過。其他組合若 build 時出現「沒有帶 nvidia-cudnn」的錯誤，
+改用 `cudnn-runtime`（CUDA 12.3.2 用 `cudnn9-runtime`）。
 
 `CUDA_VERSION` 必須寫完整三段（`12.6` 會找不到 base image）。
 2026-12 查官方索引：cu126 有 Paddle 3.0.0–3.3.x；cu129、cu130 有 3.3.x / 3.4.0。

@@ -65,13 +65,35 @@ PaddleX 原本用 `max_num_input_imgs`（預設 10）限制頁數，但做法是
 - 459 MiB 是模型權重與 CUDA context，屬於常駐用量，無法再回收。
 - `OCR_RELEASE_MEMORY=0` 可關閉回收，例如需要極低延遲、而且這張卡是服務獨占時。
 
+### 3.1 RAM 沒有回來的真正原因：PaddleX 握著上一個請求（已修正）
+
+上表的 RAM 在頁數多時仍回不來：30 頁請求後，程序實際佔用的記憶體（cgroup `anon`）
+從閒置的約 0.5 GiB 升到 2.0 GiB，放 2 分鐘也不降，**直到下一個請求結束才釋放**。
+查證過程與結論：
+
+| 假設 | 驗證 | 結果 |
+|------|------|------|
+| glibc 碎片（執行緒 arena） | `MALLOC_ARENA_MAX=2`、jemalloc、固定 `MALLOC_MMAP_THRESHOLD_` | 都沒有改善，排除 |
+| Python 循環參照等 gc | 回應送出後再跑 `gc.collect()` + `malloc_trim` | 10 頁有效，30 頁仍是 2.0 GiB |
+| 有東西還握著資料 | `/proc/<pid>/smaps`：一整塊 1284 MiB 的匿名區塊，大小相當於 30 頁影像 | **確認** |
+
+原因在 PaddleX 的 `PipelineWrapper._worker`：它在迴圈裡用局部變數 `item`、`args`、`result`
+存放請求的輸入（所有頁面影像）與結果，處理完不清掉，要等下一個請求進來覆蓋時才釋放。
+`server/serve.py` 換掉這個迴圈，交出結果後立刻清掉參照，並在回應送出後再做一次 `gc` 與 `malloc_trim`。
+
+| 30 頁 A4 請求後 2 秒的 `anon` | 閒置 | 修正前 | 只加回應後回收 | 兩者都做（現行） |
+|------------------------------|------|--------|----------------|------------------|
+| RAM | 0.5–0.6 GiB | 2.0 GiB | 1.5–2.0 GiB | **0.9–1.0 GiB** |
+
+剩下約 0.3–0.4 GiB 是 Paddle 與 OpenCV 的執行緒、快取，連續送件也不再累積。
+
 ## 4. 其他可用、但沒有採用的手段
 
 | 手段 | 說明 | 為何沒有採用 |
 |------|------|--------------|
 | `FLAGS_gpu_memory_limit_mb=<N>` | Paddle 的 VRAM 硬上限，超過時直接 OOM | 只能防止服務吃掉共用 GPU，不會降低需求；會把「慢」變成「失敗」。共用主機可考慮設成實測峰值 × 1.5 |
 | 定期重啟容器 | 徹底清掉碎片化 | 有回收機制後已不必要；需要時可用排程 `./run.sh restart`（會中斷進行中的請求） |
-| `MALLOC_ARENA_MAX=2` | 減少多執行緒造成的 glibc arena 數量 | 推論只在單一 thread 跑，效益有限；可作為 RAM 仍偏高時的下一步 |
+| `MALLOC_ARENA_MAX=2`、jemalloc | 減少 glibc 碎片 | 實測沒有改善（見 3.1），RAM 偏高的原因不是碎片 |
 | `PADDLE_PDX_SERVING_SERIAL_PIPELINE_CALLS=False` | 讓多個請求在同一程序內並行 | PaddleX 原始碼註明這是為了繞過 Paddle Inference 的 bug 才序列化，關掉有穩定性風險，而且並行會讓峰值相加 |
 
 ## 5. 容量估算
