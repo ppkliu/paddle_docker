@@ -45,6 +45,13 @@ cp .env.example .env                # 依實際環境調整
 ./run.sh ocr  path/to/file.pdf      # 輸出完整 JSON
 ```
 
+在伺服器上驗收（品質、速度、RAM、VRAM，產生一份報告）：
+
+```bash
+./check-server.sh           # 不改任何設定
+./check-server.sh --oom     # 再測 VRAM 不足時會不會改用 CPU，會短暫佔滿那張 GPU
+```
+
 ## 在 GPU 主機上部署
 
 ```bash

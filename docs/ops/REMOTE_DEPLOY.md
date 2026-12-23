@@ -43,7 +43,10 @@ curl -s http://localhost:8866/status; echo
 ./run.sh test
 python3 tests/zh/eval_ocr.py
 
-# 步驟 8：量測這台主機的效能並留存（檔案自備，約 10 頁）
+# 步驟 8：驗收並留存報告（data/server-check-*.md，不含主機名稱與 IP）
+#         --oom 會短暫佔滿服務所在的 GPU；卡上有其他程式時會自動略過
+./check-server.sh --oom
+# 也可以用自己的檔案量測效能（約 10 頁）
 python3 tests/perf/bench.py <你的.pdf> -c 1 2 -n 10 --json bench-$(date +%F).json
 ```
 
