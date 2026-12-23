@@ -100,13 +100,14 @@ curl -fsS -X POST http://localhost:8866/ocr \
 | `config/OCR.yaml` | pipeline 預設：偵測縮放（最長邊 1600）、要載入哪些模型（預設不載入 UVDoc 展平） | `./run.sh restart` |
 | `.env` 的 `OCR_PIPELINE_CONFIG` | 改用其他 yaml；設 `OCR` 會回到 PaddleX 官方原始預設 | `./run.sh restart` |
 | `.env` 的 `OCR_RELEASE_MEMORY` | `1`（預設）每個請求後歸還 VRAM 與 RAM；`0` 關閉 | `./run.sh restart` |
+| `.env` 的 `OCR_IDLE_UNLOAD_SECONDS` | 閒置幾秒後卸載模型，預設 `600`，`0` 關閉。VRAM 降到約 0.1 GB，下一個請求多約 2 秒 | `./run.sh restart` |
 | `.env` 的 `OCR_MAX_PAGES` | 單一請求的 PDF 頁數上限，預設 `100`，超過回 `422`；`0` 不限。PaddleX 原本會默默只處理前 10 頁 | `./run.sh restart` |
 | `.env` 的 `PADDLE_PDX_PDF_RENDER_SCALE` | PDF 渲染倍率，預設 `2.0`；調低可省 RAM，但小字辨識率會下降 | `./run.sh restart` |
 
 相對官方預設，現行設定讓 10 頁 A4 快約 7 倍、VRAM 峰值降 63%，處理完後 VRAM 會回落到約 0.5 GB。
 數據見 [docs/reports/RESOURCE_USAGE.md](docs/reports/RESOURCE_USAGE.md)，原理見 [docs/analysis/MEMORY_TUNING.md](docs/analysis/MEMORY_TUNING.md)。
 中文辨識的測試資料與評估方法見 [docs/usage/ZH_TESTING.md](docs/usage/ZH_TESTING.md)。
-要再加速（換 small 模型等）或了解瓶頸，見 [docs/analysis/PERFORMANCE.md](docs/analysis/PERFORMANCE.md)。
+要再加速、評估 CPU 模式或了解瓶頸，見 [docs/analysis/PERFORMANCE.md](docs/analysis/PERFORMANCE.md)。
 
 ## 模型快取
 

@@ -129,4 +129,5 @@ for i, page in enumerate(resp["result"]["ocrResults"], 1):
 | 請求逾時 | 頁數多；服務一次只處理一個請求（見 [../analysis/CONCURRENCY_DESIGN.md](../analysis/CONCURRENCY_DESIGN.md)），排隊時間也算在內。加大 client timeout |
 | `500 Internal server error`（帶了 `useDocUnwarping: true`） | 服務沒有載入 UVDoc，見第 3 節 |
 | `422`，訊息是 `PDF has N pages; at most M per request` | 超過 `OCR_MAX_PAGES`，把 PDF 切小再送，或調高上限 |
+| 閒置一段時間後，第一個請求比較慢 | 模型閒置 `OCR_IDLE_UNLOAD_SECONDS` 秒（預設 600）後會卸載，要重新載入，約多 2 秒。設 `0` 可關閉 |
 | 結果是空陣列 | `fileType` 填錯（PDF 填成 1），或頁面是空白 / 純圖 |
