@@ -11,6 +11,9 @@ RAM is reclaimed too: PaddleX's worker thread no longer keeps the last request's
 pages and results alive while idle, and once each response has been sent a full gc
 pass and malloc_trim return the freed memory to the OS.
 
+After OCR_IDLE_UNLOAD_SECONDS without a request (default 600, 0 = never) the models are
+unloaded, and the next request loads them again before it is processed.
+
 It also removes PaddleX's silent page cap: the OCR app reads at most
 `max_num_input_imgs` pages (default 10) and drops the rest with errorCode 0.
 Here every page is read, and a PDF with more than OCR_MAX_PAGES pages is
@@ -19,9 +22,11 @@ rejected with 422 instead of being truncated.
 
 import argparse
 import asyncio
+import copy
 import gc
 import logging
 import os
+import queue
 import time
 
 from paddlex import create_pipeline
@@ -87,20 +92,56 @@ def _make_releaser(predictors):
     return release
 
 
-def _wrap_predict(pipeline, release):
-    original = pipeline.predict
+class _ManagedPipeline:
+    """Pipeline that releases memory after each call and can be unloaded and reloaded.
 
-    def predict(*args, **kwargs):
+    PaddleX's app only ever calls `predict`, so the real pipeline can be dropped while the
+    service is idle and rebuilt by the next call. predict and unload must run in the same
+    thread (PaddleX's serial worker): that is what keeps an unload from hitting a running
+    inference, and it is why there is no lock here.
+    """
+
+    def __init__(self, factory, release_memory: bool):
+        self._factory = factory
+        self._release_memory = release_memory
+        self._pipeline = None
+        self._release = None
+        self.load()  # load at startup, so a bad config or a missing model fails right away
+
+    @property
+    def loaded(self) -> bool:
+        return self._pipeline is not None
+
+    def load(self) -> None:
+        start = time.perf_counter()
+        pipeline = self._factory()
+        # Only this pipeline's predictors exist now: the previous ones went with unload().
+        self._release = _make_releaser(_find_predictors())
+        self._pipeline = pipeline
+        log.info("models loaded in %.1f s", time.perf_counter() - start)
+
+    def unload(self) -> None:
+        # The releaser holds the predictors, so both references have to go.
+        self._pipeline = None
+        self._release = None
+        _make_releaser([])()
+
+    def predict(self, *args, **kwargs):
+        if not self.loaded:
+            self.load()
         try:
-            yield from original(*args, **kwargs)
+            yield from self._pipeline.predict(*args, **kwargs)
         finally:
-            release()
+            if self._release_memory:
+                self._release()
 
-    pipeline.predict = predict
 
+def _patch_worker(pipeline: _ManagedPipeline, idle_seconds: int) -> None:
+    """Replace the loop of PaddleX's serial worker thread. Two changes:
 
-def _patch_worker_references():
-    """Stop PaddleX's serial worker thread from holding the last request's data.
+    1. It does not hold the last request's data while idle.
+    2. It unloads the models after idle_seconds without a request (0 = never). Doing this
+       here, not in a timer thread, means an unload can never overlap an inference.
 
     PipelineWrapper._worker keeps `item`, `args` and `result` as locals until the next
     request arrives, so the rendered pages and results of the last request (about 1.3 GiB
@@ -112,7 +153,16 @@ def _patch_worker_references():
     def _worker(self):
         assert self._queue is not None
         while not self._closed:
-            item = self._queue.get()
+            try:
+                timeout = idle_seconds if idle_seconds > 0 and pipeline.loaded else None
+                item = self._queue.get(timeout=timeout)
+            except queue.Empty:
+                try:
+                    pipeline.unload()
+                    log.info("idle for %d s: models unloaded", idle_seconds)
+                except Exception:  # the worker thread must survive, or every request hangs
+                    log.exception("unloading the models failed")
+                continue
             if item is None:
                 break
             func, args, kwargs, fut = item
@@ -127,10 +177,14 @@ def _patch_worker_references():
                 self._queue.task_done()
                 func = args = kwargs = fut = result = None
 
-    if hasattr(_app.PipelineWrapper, "_worker"):
-        _app.PipelineWrapper._worker = _worker
-    else:
+    if not hasattr(_app.PipelineWrapper, "_worker"):
         log.warning("PipelineWrapper._worker not found; idle memory may stay high")
+        return
+    if not _app.SERVING_SERIAL_PIPELINE_CALLS:
+        log.warning("serial pipeline calls are off: models will not be unloaded when idle")
+        return
+    _app.PipelineWrapper._worker = _worker
+    log.info("unload models when idle: %s", f"after {idle_seconds} s" if idle_seconds > 0 else "off")
 
 
 class _TrimAfterResponse:
@@ -213,24 +267,20 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[ocr-serve] %(message)s")
 
     config = load_pipeline_config(args.pipeline)
-    pipeline = create_pipeline(config=config, device=args.device)
     log.info("pipeline config: %s, device: %s", args.pipeline, args.device)
-
-    if _env_flag("OCR_RELEASE_MEMORY", True):
-        predictors = _find_predictors()
-        _wrap_predict(pipeline, _make_releaser(predictors))
-        log.info("memory release after each request: on (%d predictors)", len(predictors))
-    else:
-        log.info("memory release after each request: off")
+    release_memory = _env_flag("OCR_RELEASE_MEMORY", True)
+    pipeline = _ManagedPipeline(
+        lambda: create_pipeline(config=copy.deepcopy(config), device=args.device), release_memory
+    )
+    log.info("memory release after each request: %s", "on" if release_memory else "off")
 
     max_pages = _env_int("OCR_MAX_PAGES", 100)
     _apply_page_limit(config, max_pages)
     log.info("max PDF pages per request: %s", max_pages if max_pages > 0 else "unlimited")
 
-    if _env_flag("OCR_RELEASE_MEMORY", True):
-        _patch_worker_references()
+    _patch_worker(pipeline, _env_int("OCR_IDLE_UNLOAD_SECONDS", 600))
     app = create_pipeline_app(pipeline, config)
-    if _env_flag("OCR_RELEASE_MEMORY", True):
+    if release_memory:
         app.add_middleware(_TrimAfterResponse, trim=_post_response_trim())
     run_server(app, host=args.host, port=args.port)
 

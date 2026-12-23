@@ -70,6 +70,7 @@ COPY server/ /app/server/
 COPY config/ /app/config/
 ENV OCR_PIPELINE_CONFIG=/app/config/OCR.yaml \
     OCR_RELEASE_MEMORY=1 \
+    OCR_IDLE_UNLOAD_SECONDS=600 \
     OCR_MAX_PAGES=100
 
 # OCR serving port
