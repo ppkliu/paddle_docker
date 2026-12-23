@@ -6,6 +6,7 @@
 """
 
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -46,7 +47,7 @@ class FallbackTest(unittest.TestCase):
         for target, value in (
             ("serve.time.monotonic", lambda: self.now),
             ("serve._make_releaser", lambda predictors: lambda: None),
-            ("serve._find_predictors", list),
+            ("serve._find_runners", list),
         ):
             patcher = mock.patch(target, value)
             patcher.start()
@@ -54,12 +55,11 @@ class FallbackTest(unittest.TestCase):
         serve.log.disabled = True
         self.fakes = Fakes()
 
-    def make(self, device="gpu:0", fallback=True):
-        return serve._ManagedPipeline(self.fakes, device, True, fallback, 60)
+    def make(self, device="gpu:0", fallback=True, **kwargs):
+        return serve._ManagedPipeline(self.fakes, device, True, fallback, 60, **kwargs)
 
     def run_pages(self, pipeline):
-        with pipeline.session():
-            return [pipeline.predict(page) for page in ("a", "b")]
+        return pipeline.run(lambda i: pipeline.predict("ab"[i]), 2)
 
     def test_healthy_gpu_is_used(self):
         self.assertEqual(self.run_pages(self.make()), ["gpu:0:a", "gpu:0:b"])
@@ -134,19 +134,92 @@ class FallbackTest(unittest.TestCase):
     def test_optional_work_does_not_move_the_service_to_cpu(self):
         p = self.make()
         self.fakes.gpu_errors = [OOM, ValueError("bad input")]
-        with p.session():
+
+        def job(_):
             p.predict("a")
             self.assertIsNone(p.try_predict("b"))
-            with self.assertRaises(ValueError):
-                p.try_predict("b")
+            return p.try_predict("b")
+
+        with self.assertRaises(ValueError):
+            p.run(job, 1)
         self.assertEqual((p.device, p.fallback_count), ("gpu:0", 0))
 
     def test_session_without_ocr_does_not_load_models(self):
         p = self.make()
         p.unload()
-        with p.session():
-            pass
+        self.assertEqual(p.run(lambda i: i, 2), [0, 1])
         self.assertFalse(p.loaded)
+
+    def test_both_pages_in_progress_can_fail(self):
+        p = self.make()
+        self.fakes.gpu_errors = [OOM, OOM]
+        self.assertEqual(p.run(lambda i: p.predict("b"), 4), ["cpu:b"] * 4)
+        self.assertEqual(self.fakes.loads, ["gpu:0", "cpu"])
+
+    def test_changes_are_announced(self):
+        events = []
+        p = self.make(on_change=lambda event, reason: events.append(event))
+        self.fakes.gpu_errors = [OOM]
+        self.run_pages(p)
+        self.run_pages(p)
+        self.assertEqual(events, ["gpu_failed"])
+        self.now += 61
+        self.run_pages(p)
+        self.run_pages(p)
+        self.assertEqual(events, ["gpu_failed", "gpu_recovered"])
+
+
+class FreeVramTest(unittest.TestCase):
+    def check(self, **result):
+        with mock.patch("serve.subprocess.run", **result):
+            serve._require_free_vram(1600)
+
+    def test_too_little_memory_is_a_gpu_error(self):
+        self.check(return_value=mock.Mock(stdout="1600\n"))
+        with self.assertRaises(MemoryError) as raised:
+            self.check(return_value=mock.Mock(stdout="900\n"))
+        self.assertTrue(serve._is_gpu_error(raised.exception))
+
+    def test_unreadable_memory_does_not_block(self):
+        self.check(side_effect=FileNotFoundError)
+        self.check(return_value=mock.Mock(stdout="[N/A]\n"))
+
+
+class PagesInProgressTest(unittest.TestCase):
+    def setUp(self):
+        for target, value in (
+            ("serve._make_releaser", lambda predictors: lambda: None),
+            ("serve._find_runners", list),
+        ):
+            patcher = mock.patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        serve.log.disabled = True
+        self.pipeline = serve._ManagedPipeline(Fakes(), "gpu:0", True, True, 60, 2)
+
+    def test_pages_overlap_but_models_stay_in_one_thread(self):
+        both = threading.Barrier(2, timeout=5)  # 兩頁沒有同時進行就會逾時
+        model_threads = set()
+
+        def job(index):
+            both.wait()
+            self.pipeline._in_run_thread(lambda: model_threads.add(threading.get_ident()))
+            return index
+
+        self.assertEqual(self.pipeline.run(job, 6), list(range(6)))
+        self.assertEqual(model_threads, {threading.get_ident()})
+
+    def test_error_stops_the_request_and_the_next_one_works(self):
+        started = []
+
+        def job(index):
+            started.append(index)
+            raise ValueError(f"page {index}")
+
+        with self.assertRaises(ValueError):
+            self.pipeline.run(job, 50)
+        self.assertLess(len(started), 5)
+        self.assertEqual(self.pipeline.run(lambda i: i, 3), [0, 1, 2])
 
 
 if __name__ == "__main__":

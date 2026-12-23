@@ -17,6 +17,7 @@ RAM / VRAM 只有在服務主機上執行時才量得到（用 docker exec 與 n
 import argparse
 import base64
 import json
+import os
 import math
 import subprocess
 import sys
@@ -25,6 +26,10 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+HEADERS = {"Content-Type": "application/json"}
+if os.environ.get("OCR_API_KEY"):  # 服務有設定金鑰時
+    HEADERS["Authorization"] = f"Bearer {os.environ['OCR_API_KEY']}"
 
 
 def run(cmd: list[str]) -> str:
@@ -65,7 +70,7 @@ def status(url: str) -> dict:
 
 
 def call(url: str, body: bytes, timeout: int) -> tuple[float, int, str]:
-    req = urllib.request.Request(f"{url}/ocr", body, {"Content-Type": "application/json"})
+    req = urllib.request.Request(f"{url}/ocr", body, HEADERS)
     start = time.perf_counter()
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import sys
 import time
 import unicodedata
@@ -32,6 +33,9 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
+HEADERS = {"Content-Type": "application/json"}
+if os.environ.get("OCR_API_KEY"):  # 服務有設定金鑰時
+    HEADERS["Authorization"] = f"Bearer {os.environ['OCR_API_KEY']}"
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 
 
@@ -71,7 +75,7 @@ def call_ocr(url: str, path: Path, timeout: int, options: dict) -> tuple[list[st
         "useCache": False,
         **options,
     }).encode()
-    req = urllib.request.Request(f"{url}/ocr", body, {"Content-Type": "application/json"})
+    req = urllib.request.Request(f"{url}/ocr", body, HEADERS)
     t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.load(resp)

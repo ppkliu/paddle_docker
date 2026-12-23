@@ -3,7 +3,6 @@
 執行方式見 test_fallback.py。
 """
 
-import contextlib
 import sys
 import unittest
 from pathlib import Path
@@ -13,6 +12,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server"))
 import documents  # noqa: E402
 import ocr_api  # noqa: E402
+import paragraphs  # noqa: E402
 
 SENTENCE = "The quarterly report was approved by the board"
 
@@ -121,9 +121,20 @@ class PdfSourceTest(unittest.TestCase):
         self.assertAlmostEqual(source.image(0, 2.0).shape[1], width * 2, delta=2)
 
     def test_page_limit(self):
-        with self.assertRaisesRegex(documents.PageLimitError, "3 pages; at most 2"):
+        with self.assertRaisesRegex(documents.PageError, "3 pages, 3 requested; at most 2"):
             documents.PdfSource(make_pdf("", pages=3), 2)
         self.assertEqual(len(documents.PdfSource(make_pdf("", pages=3), 0)), 3)
+        part = documents.PdfSource(make_pdf("", pages=3), 2, "2-")  # 上限只算要處理的頁
+        self.assertEqual([part.page_number(i) for i in range(len(part))], [2, 3])
+        self.assertEqual((part.info.numPages, part.total_pages), (2, 3))
+
+    def test_page_selection(self):
+        cases = {None: [0, 1, 2, 3], "": [0, 1, 2, 3], "2": [1], "3-9": [2, 3], " 1 - 2 , 4": [0, 1, 3], "3,1,3-": [0, 2, 3]}
+        for spec, expected in cases.items():
+            self.assertEqual(documents.select_pages(spec, 4), expected, spec)
+        for spec in ("0", "5", "3-2", "a", "1,,2", "-2", "1 2"):
+            with self.assertRaises(documents.PageError, msg=spec):
+                documents.select_pages(spec, 4)
 
 
 class Item(dict):
@@ -142,9 +153,8 @@ class FakePipeline:
     def __init__(self, *items):
         self.items, self.calls = list(items), []
 
-    @contextlib.contextmanager
-    def session(self):
-        yield
+    def run(self, job, count):
+        return [job(i) for i in range(count)]
 
     def predict(self, image, **options):
         self.calls.append((image.shape, options))
@@ -160,6 +170,9 @@ class FakeSource:
     def __len__(self):
         return self.pages
 
+    def page_number(self, index):
+        return index + 1
+
     def text(self, index):
         return (None, "test") if index % 2 else ([(f"text {index}", (1, 2, 3, 4))], None)
 
@@ -172,18 +185,7 @@ class FakeSource:
 
 class ProcessTest(unittest.TestCase):
     def run_pages(self, pipeline, source, use_text=False, retry=0.02):
-        return ocr_api.process(pipeline, source, {}, use_text, retry)
-
-    def test_only_one_page_is_prepared_ahead(self):
-        source, ahead = FakeSource(20), []
-
-        class Pipeline(FakePipeline):
-            def predict(self, image, **options):
-                ahead.append(source.prepared - len(ahead))
-                return item("x", 0.99)
-
-        self.assertEqual(len(self.run_pages(Pipeline(), source)), 20)
-        self.assertLessEqual(max(ahead), 2)  # 目前這頁和下一頁
+        return ocr_api.process(pipeline, source, ocr_api.Task({}, use_text, retry))
 
     def test_text_pages_skip_ocr_and_keep_the_order(self):
         pipeline = FakePipeline(item("ocr 1", 0.99), item("ocr 3", 0.99))
@@ -219,6 +221,37 @@ class ProcessTest(unittest.TestCase):
         with self.assertRaises(ocr_api.HTTPException) as caught:
             self.run_pages(FakePipeline(item("x", 0.99)), FakeSource(2, fail_at=1))
         self.assertEqual(caught.exception.status_code, 422)
+
+
+class ParagraphTest(unittest.TestCase):
+    def merge(self, *lines):
+        return paragraphs.merge_lines([x[0] for x in lines], [x[1] for x in lines])
+
+    def test_lines_of_a_paragraph_are_joined(self):
+        merged = self.merge(
+            ("第一段的第一行一直寫到", (40, 0, 400, 20)),
+            ("最右邊，這裡結束。", (0, 25, 200, 45)),
+            ("第二段另起一行，也寫到", (40, 50, 400, 70)),
+            ("第二行。", (0, 75, 80, 95)),
+        )
+        self.assertEqual(merged, ["第一段的第一行一直寫到最右邊，這裡結束。", "第二段另起一行，也寫到第二行。"])
+
+    def test_columns_headings_and_items_stay_apart(self):
+        merged = self.merge(
+            ("Heading", (0, 0, 400, 40)),
+            ("left column goes", (0, 50, 200, 70)),
+            ("right column goes", (250, 50, 450, 70)),
+            ("on here", (0, 75, 200, 95)),
+            ("there too", (250, 75, 450, 95)),
+            ("1. an item", (0, 100, 200, 120)),
+            ("2. an item", (0, 125, 200, 145)),
+        )
+        self.assertEqual(merged, ["Heading", "left column goes on here", "right column goes there too", "1. an item", "2. an item"])
+
+    def test_join(self):
+        self.assertEqual(paragraphs.join("recog-", "nition"), "recognition")
+        self.assertEqual(paragraphs.join("GPU-", "Based"), "GPU- Based")
+        self.assertEqual(paragraphs.join("使用", "GPU"), "使用GPU")
 
 
 class CacheTest(unittest.TestCase):
