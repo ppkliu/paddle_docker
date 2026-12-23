@@ -248,6 +248,10 @@ class ParagraphTest(unittest.TestCase):
         )
         self.assertEqual(merged, ["Heading", "left column goes on here", "right column goes there too", "1. an item", "2. an item"])
 
+    def test_columns_of_a_table_are_not_joined(self):
+        lines = [(str(n), (0, 25 * n, 40, 25 * n + 20)) for n in range(4)]
+        self.assertEqual(self.merge(*lines), ["0", "1", "2", "3"])
+
     def test_join(self):
         self.assertEqual(paragraphs.join("recog-", "nition"), "recognition")
         self.assertEqual(paragraphs.join("GPU-", "Based"), "GPU- Based")
