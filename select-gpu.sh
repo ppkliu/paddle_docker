@@ -6,28 +6,92 @@
 #      - 記憶體項防 OOM，利用率項防算力爭用
 #      - PADDLE_GPU_WEIGHT_UTIL=0 → 純記憶體規則（舊行為）
 #   3. 設 CUDA_VISIBLE_DEVICES 後 exec 原始指令
+#
+# 裝置（OCR_DEVICE）:
+#   auto（預設）→ 有 GPU 就用 GPU；沒有 GPU、GPU 測試失敗、或之後使用中出錯，都自動改用 CPU
+#   gpu          → 一定要用 GPU，有問題就報錯，不會退回 CPU
+#   cpu          → 一定用 CPU，不碰 GPU
 # 覆寫:
 #   PADDLE_GPU_INDEX=2  → 強制用指定卡，跳過自動挑選
 #   PADDLE_GPU_ALL=1    → 不限制，暴露所有卡給 Paddle
 set -euo pipefail
 
-# 無 nvidia-smi（CPU 模式 / 未掛 GPU）→ 直接執行
-if ! command -v nvidia-smi &>/dev/null; then
-  echo "[select-gpu] nvidia-smi 不可用，跳過 GPU 挑選"
+# 以 CPU 執行。GPU 版 Paddle 一載入就需要驅動的 libcuda.so.1，沒有 GPU 的主機上沒有這個檔案，
+# 所以改用 NVIDIA 官方的 stub（空殼，只滿足連結）。它不在預設搜尋路徑，GPU 模式一定用真的驅動。
+run_on_cpu() {
+  export OCR_DEVICE=cpu CUDA_VISIBLE_DEVICES=-1
+  export LD_LIBRARY_PATH="/opt/cuda-stub${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   exec "$@"
-fi
+}
+
+# 實際在 GPU 上跑一次矩陣乘法與卷積。放在獨立程序裡：驅動不合時 Paddle 可能直接 abort，
+# 這種錯誤在服務程序內攔不住，會變成容器反覆重啟。
+gpu_works() {
+  timeout 180 python3 - >/tmp/gpu-probe.log 2>&1 <<'EOF'
+import paddle
+paddle.set_device("gpu:0")
+x = paddle.ones([1, 3, 32, 32])
+y = paddle.nn.functional.conv2d(x, paddle.ones([4, 3, 3, 3]))
+assert float(paddle.matmul(y, y, transpose_y=True).sum()) > 0
+EOF
+}
+
+# 挑好卡之後從這裡啟動
+run_on_gpu() {
+  if [[ "${OCR_GPU_FALLBACK:-0}" == 1 ]] && ! gpu_works; then
+    if grep -qiE 'out of memory|ResourceExhausted' /tmp/gpu-probe.log; then
+      # 只是 VRAM 暫時被佔滿：交給服務處理，它會先用 CPU，之後再試 GPU
+      echo "[select-gpu] ⚠️  GPU 測試時 VRAM 不足，由服務決定是否先用 CPU"
+    else
+      OCR_GPU_PROBE_ERROR=$(grep -v '^ *$' /tmp/gpu-probe.log | tail -n 1 | cut -c1-300 || true)
+      export OCR_GPU_PROBE_ERROR="${OCR_GPU_PROBE_ERROR:-GPU 測試逾時或異常結束}"
+      echo "[select-gpu] ⚠️  GPU 測試失敗，改用 CPU（會慢數倍），修好後需重啟容器。原因：$OCR_GPU_PROBE_ERROR"
+      run_on_cpu "$@"
+    fi
+  fi
+  exec "$@"
+}
+
+gpu_available() {
+  command -v nvidia-smi &>/dev/null && nvidia-smi -L 2>/dev/null | grep -q '^GPU '
+}
+
+case "${OCR_DEVICE:=auto}" in
+  cpu)
+    echo "[select-gpu] OCR_DEVICE=cpu，使用 CPU"
+    run_on_cpu "$@"
+    ;;
+  gpu)
+    if ! gpu_available; then
+      echo "[select-gpu] ERROR: OCR_DEVICE=gpu，但容器內偵測不到 GPU（檢查驅動、nvidia-container-toolkit、--gpus）" >&2
+      exit 1
+    fi
+    ;;
+  auto)
+    if ! gpu_available; then
+      echo "[select-gpu] ⚠️  偵測不到 GPU，改用 CPU（會慢數倍；要禁止退回請設 OCR_DEVICE=gpu）"
+      run_on_cpu "$@"
+    fi
+    export OCR_GPU_FALLBACK=1
+    ;;
+  *)
+    echo "[select-gpu] ERROR: OCR_DEVICE 只能是 auto、gpu 或 cpu，目前是 '${OCR_DEVICE}'" >&2
+    exit 1
+    ;;
+esac
+export OCR_DEVICE=gpu
 
 # 強制指定卡
 if [[ -n "${PADDLE_GPU_INDEX:-}" ]]; then
   echo "[select-gpu] 使用指定 GPU: ${PADDLE_GPU_INDEX}"
   export CUDA_VISIBLE_DEVICES="${PADDLE_GPU_INDEX}"
-  exec "$@"
+  run_on_gpu "$@"
 fi
 
 # 不限制（暴露所有卡）
 if [[ "${PADDLE_GPU_ALL:-0}" == "1" ]]; then
   echo "[select-gpu] PADDLE_GPU_ALL=1，暴露所有 GPU"
-  exec "$@"
+  run_on_gpu "$@"
 fi
 
 # 加權參數（可被環境變數覆寫）
@@ -59,7 +123,7 @@ done
 
 if [[ ${#IDX_LIST[@]} -eq 0 ]]; then
   echo "[select-gpu] 未偵測到 GPU，直接執行"
-  exec "$@"
+  run_on_gpu "$@"
 fi
 
 echo "[select-gpu] 偵測到 ${#IDX_LIST[@]} 張 GPU（採樣 ${SAMPLES} 次，權重 mem=${W_MEM}/util=${W_UTIL}）:"
@@ -81,7 +145,7 @@ done
 
 if [[ -z "$BEST_IDX" ]]; then
   echo "[select-gpu] 挑選失敗，直接執行（Paddle 預設 GPU 0）"
-  exec "$@"
+  run_on_gpu "$@"
 fi
 
 # 警告：若挑中的卡記憶體接近滿
@@ -96,4 +160,4 @@ fi
 echo "[select-gpu] ✓ 挑選 GPU ${BEST_IDX}（score ${BEST_SCORE}）"
 export CUDA_VISIBLE_DEVICES="${BEST_IDX}"
 
-exec "$@"
+run_on_gpu "$@"

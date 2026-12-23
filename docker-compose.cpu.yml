@@ -1,0 +1,9 @@
+# 沒有 GPU 的主機用：拿掉 GPU 需求，改以 CPU 執行同一個 image。
+# ./run.sh 會自動疊加；手動執行：
+#   docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d
+# !reset 需要 Docker Compose 2.24 以上。
+services:
+  paddleocr:
+    deploy: !reset null
+    environment:
+      - OCR_DEVICE=cpu

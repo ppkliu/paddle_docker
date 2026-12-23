@@ -54,6 +54,16 @@ RUN pip install --upgrade pip setuptools wheel && \
                "${SP}"/paddle/libs/libflashattn*.so "${SP}/paddle/libs/libflashmaskv2.so" ; \
     fi
 
+# 沒有 GPU 的主機也能用同一個 image：取出 NVIDIA 官方的 libcuda stub（約 70 KB）。
+# 只有 select-gpu.sh 判定用 CPU 時才會加進 LD_LIBRARY_PATH。
+RUN CUDA_MM="$(echo "${CUDA_VERSION%.*}" | tr . -)" && cd /tmp && apt-get update && \
+    apt-get download "cuda-driver-dev-${CUDA_MM}" && \
+    dpkg-deb -x cuda-driver-dev-*.deb stub && \
+    mkdir -p /opt/cuda-stub && \
+    cp "$(find stub -path '*stubs/libcuda.so' | head -n 1)" /opt/cuda-stub/libcuda.so.1 && \
+    LD_LIBRARY_PATH=/opt/cuda-stub python3 -c "import paddle; paddle.set_device('cpu')" && \
+    rm -rf stub cuda-driver-dev-*.deb /var/lib/apt/lists/*
+
 # 模型快取（掛 volume 保存，避免每次重建容器都重新下載）
 ENV PADDLE_PDX_CACHE_HOME=/models
 RUN mkdir -p /models /app/data
@@ -68,7 +78,11 @@ RUN chmod +x /usr/local/bin/select-gpu.sh
 # config/ 也由 compose 掛載，改設定不必重建 image。
 COPY server/ /app/server/
 COPY config/ /app/config/
-ENV OCR_PIPELINE_CONFIG=/app/config/OCR.yaml \
+ENV OCR_DEVICE=auto \
+    OCR_GPU_RETRY_SECONDS=60 \
+    OCR_PRECISION=auto \
+    OCR_DEVICE_ARGMAX=1 \
+    OCR_PIPELINE_CONFIG=/app/config/OCR.yaml \
     OCR_RELEASE_MEMORY=1 \
     OCR_IDLE_UNLOAD_SECONDS=600 \
     OCR_MAX_PAGES=100
@@ -82,5 +96,5 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=600s --retries=3 \
 
 ENTRYPOINT ["/usr/local/bin/select-gpu.sh"]
 # PaddleOCR 3.x 的 HTTP 服務由 PaddleX 提供（paddleocr CLI 沒有 --serve），server/serve.py 包了一層。
-# select-gpu.sh 已用 CUDA_VISIBLE_DEVICES 限定單卡，容器內永遠是 gpu:0。
-CMD ["python3", "/app/server/serve.py", "--device", "gpu:0", "--host", "0.0.0.0", "--port", "8866"]
+# select-gpu.sh 決定用 GPU 或 CPU；GPU 時已用 CUDA_VISIBLE_DEVICES 限定單卡，容器內永遠是 gpu:0。
+CMD ["python3", "/app/server/serve.py", "--host", "0.0.0.0", "--port", "8866"]

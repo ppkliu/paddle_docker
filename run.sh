@@ -9,14 +9,52 @@
 #   ./run.sh test [檔案]      # 發送 OCR 測試請求；不給檔案時在容器內產生一份測試 PDF
 #   ./run.sh ocr <檔案>       # OCR 指定的 PDF / 圖片，輸出完整 JSON（文字、分數、座標）
 # 環境變數:
+#   OCR_DEVICE=cpu|gpu        # 指定裝置（預設 auto：host 有 GPU 就用 GPU，否則用 CPU）
 #   OCR_VISUALIZE=1           # 回應附上視覺化圖片（預設不附，10 頁 PDF 可達約 28 MB）
 set -euo pipefail
 CALLER_PWD="$PWD"             # 相對路徑的檔案參數以呼叫時的目錄為準
 cd "$(dirname "$0")"
 
+CALLER_DEVICE="${OCR_DEVICE:-}"   # 命令列指定的裝置優先於 .env
 if [[ -f .env ]]; then
   set -a; source .env; set +a
 fi
+export OCR_DEVICE="${CALLER_DEVICE:-${OCR_DEVICE:-auto}}"
+
+# compose 預設要求 GPU，用 CPU 時要疊加 docker-compose.cpu.yml，否則容器無法建立
+COMPOSE=(docker compose)
+USE_CPU=0
+use_cpu() {
+  USE_CPU=1
+  COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.cpu.yml)
+}
+# auto 時，容器若因 GPU 相關原因無法建立（例如沒裝 nvidia-container-toolkit），改用 CPU 再試一次
+compose_up() {
+  local log rc=0
+  log=$(mktemp)
+  "${COMPOSE[@]}" up -d 2>&1 | tee "$log" || rc=$?
+  if [[ $rc -ne 0 && "$OCR_DEVICE" == auto && $USE_CPU -eq 0 ]] && grep -qiE 'nvidia|gpu|cdi' "$log"; then
+    echo "⚠️  無法以 GPU 啟動容器，改用 CPU（會慢數倍）"
+    use_cpu
+    rc=0
+    "${COMPOSE[@]}" up -d || rc=$?
+  fi
+  rm -f "$log"
+  return "$rc"
+}
+select_device() {
+  case "$OCR_DEVICE" in
+    gpu) ;;
+    cpu) use_cpu ;;
+    auto)
+      if ! nvidia-smi -L 2>/dev/null | grep -q '^GPU '; then
+        echo "host 偵測不到 GPU，改用 CPU（會慢數倍）"
+        use_cpu
+      fi
+      ;;
+    *) echo "ERROR: OCR_DEVICE 只能是 auto、gpu 或 cpu，目前是 '${OCR_DEVICE}'" >&2; exit 1 ;;
+  esac
+}
 
 PORT="${PADDLEOCR_PORT:-8866}"
 URL="http://localhost:${PORT}"
@@ -58,8 +96,9 @@ for i, p in enumerate(pages, 1):
 
 case "${1:-start}" in
   start)
+    select_device
     mkdir -p data "${PADDLEOCR_MODELS_DIR:-./models}"
-    docker compose up -d
+    compose_up
     echo "PaddleOCR 已啟動 (port ${PORT})；第一次啟動要下載模型，用 ./run.sh logs 觀察"
     ;;
   stop)
@@ -67,8 +106,9 @@ case "${1:-start}" in
     echo "PaddleOCR 已停止"
     ;;
   restart)
+    select_device
     docker compose down
-    docker compose up -d
+    compose_up
     echo "PaddleOCR 已重啟"
     ;;
   logs)
@@ -80,6 +120,7 @@ case "${1:-start}" in
     if curl -fsS "${URL}/health" 2>/dev/null; then
       echo ""
       echo "✓ Health check passed"
+      echo "裝置: $(curl -fsS "${URL}/status" 2>/dev/null || echo 未知)"
     else
       echo "✗ Health check failed (服務可能仍在啟動或下載模型中)"
     fi
