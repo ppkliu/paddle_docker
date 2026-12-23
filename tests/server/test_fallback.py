@@ -32,8 +32,8 @@ class Fakes:
 
         class Pipeline:
             def predict(self, pages):
-                for i, page in enumerate(pages):
-                    if i == 1 and device != "cpu" and fakes.gpu_errors:
+                for page in pages:
+                    if page == "b" and device != "cpu" and fakes.gpu_errors:
                         raise fakes.gpu_errors.pop(0)
                     yield f"{device}:{page}"
 
@@ -58,15 +58,16 @@ class FallbackTest(unittest.TestCase):
         return serve._ManagedPipeline(self.fakes, device, True, fallback, 60)
 
     def run_pages(self, pipeline):
-        return list(pipeline.predict(["a", "b"]))
+        with pipeline.session():
+            return [pipeline.predict(page) for page in ("a", "b")]
 
     def test_healthy_gpu_is_used(self):
         self.assertEqual(self.run_pages(self.make()), ["gpu:0:a", "gpu:0:b"])
 
-    def test_failed_request_is_rerun_on_cpu_without_duplicates(self):
+    def test_request_goes_on_from_the_failed_page_on_cpu(self):
         p = self.make()
-        self.fakes.gpu_errors = [OOM]  # 第 2 頁才失敗，第 1 頁不能重複出現
-        self.assertEqual(self.run_pages(p), ["cpu:a", "cpu:b"])
+        self.fakes.gpu_errors = [OOM]  # 第 2 頁才失敗，第 1 頁的結果保留
+        self.assertEqual(self.run_pages(p), ["gpu:0:a", "cpu:b"])
         self.assertTrue(p.status()["fallbackActive"])
         self.assertEqual(
             p.status()["lastGpuError"], "MemoryError: Out of memory error on GPU 0."
@@ -87,7 +88,7 @@ class FallbackTest(unittest.TestCase):
         self.fakes.gpu_errors = [OOM, OOM]
         self.run_pages(p)
         self.now += 61
-        self.assertEqual(self.run_pages(p)[0], "cpu:a")
+        self.assertEqual(self.run_pages(p)[1], "cpu:b")
         self.now += 61  # 第二次要等 120 秒
         self.assertEqual(self.run_pages(p)[0], "cpu:a")
         self.now += 60
@@ -129,6 +130,23 @@ class FallbackTest(unittest.TestCase):
         with self.assertRaises(MemoryError):
             self.run_pages(p)
         self.assertEqual(p.device, "gpu:0")
+
+    def test_optional_work_does_not_move_the_service_to_cpu(self):
+        p = self.make()
+        self.fakes.gpu_errors = [OOM, ValueError("bad input")]
+        with p.session():
+            p.predict("a")
+            self.assertIsNone(p.try_predict("b"))
+            with self.assertRaises(ValueError):
+                p.try_predict("b")
+        self.assertEqual((p.device, p.fallback_count), ("gpu:0", 0))
+
+    def test_session_without_ocr_does_not_load_models(self):
+        p = self.make()
+        p.unload()
+        with p.session():
+            pass
+        self.assertFalse(p.loaded)
 
 
 if __name__ == "__main__":

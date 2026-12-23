@@ -1,0 +1,251 @@
+"""文字層判斷、逐頁處理、重跑與快取的測試，不需要 GPU 或模型。
+
+執行方式見 test_fallback.py。
+"""
+
+import contextlib
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server"))
+import documents  # noqa: E402
+import ocr_api  # noqa: E402
+
+SENTENCE = "The quarterly report was approved by the board"
+
+
+def make_pdf(content: str, *, pages: int = 1, page_extra: str = "") -> bytes:
+    """最小的 PDF：A4、Helvetica，另有一張可用 /Im1 畫出的 1x1 圖片。"""
+    kids = " ".join(f"{5 + i} 0 R" for i in range(pages))
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {pages} >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray"
+        " /BitsPerComponent 8 /Length 1 >>\nstream\n0\nendstream",
+    ]
+    objects += [
+        f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents {5 + pages} 0 R {page_extra}"
+        " /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 4 0 R >> >> >>"
+    ] * pages
+    objects.append(f"<< /Length {len(content)} >>\nstream\n{content}\nendstream")
+    out, offsets = "%PDF-1.4\n", []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n{body}\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n"
+    out += "".join(f"{offset:010} 00000 n \n" for offset in offsets)
+    out += f"trailer << /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+    return out.encode("latin-1")
+
+
+def text_at(x: int, y: int, text: str, extra: str = "") -> str:
+    return f"BT {extra} /F1 12 Tf {x} {y} Td ({text}) Tj ET\n"
+
+
+class TextLayerTest(unittest.TestCase):
+    def read(self, content, **kwargs):
+        self.source = documents.PdfSource(make_pdf(content, **kwargs), 100)
+        self.addCleanup(self.source.close)
+        return self.source.text(0)
+
+    def test_digital_page_is_read_with_positions(self):
+        lines, reason = self.read(text_at(100, 742, SENTENCE) + text_at(100, 700, "Second line"))
+        self.assertIsNone(reason)
+        self.assertEqual([text for text, _ in lines], [SENTENCE, "Second line"])
+        left, top, right, bottom = lines[0][1]  # 倍率 2：x=100 -> 200，y=842-742 -> 200
+        self.assertAlmostEqual(left, 200, delta=6)
+        self.assertAlmostEqual(bottom, 200, delta=8)
+        self.assertTrue(left < right and top < bottom)
+
+    def test_text_drawn_twice_is_reported_once(self):
+        lines, _ = self.read(text_at(100, 742, SENTENCE) * 2 + text_at(100, 700, SENTENCE))
+        self.assertEqual(len(lines), 2)  # 位置不同的相同文字要保留
+
+    def test_columns_on_one_line_are_split(self):
+        lines, _ = self.read(text_at(50, 700, SENTENCE) + text_at(450, 700, "1,234"))
+        self.assertEqual([text for text, _ in lines], [SENTENCE, "1,234"])
+
+    def test_rotated_page_keeps_positions_inside_the_page(self):
+        lines, _ = self.read(text_at(100, 742, SENTENCE), page_extra="/Rotate 90")
+        width, height = self.source.size(0)
+        self.assertGreater(width, height)
+        left, top, right, bottom = lines[0][1]
+        self.assertTrue(0 <= left < right <= width and 0 <= top < bottom <= height)
+        self.assertGreater(bottom - top, right - left)  # 文字跟著頁面轉成直的
+
+    def test_pages_that_need_ocr(self):
+        sentence = text_at(100, 742, SENTENCE)
+        cases = {
+            "too little text": text_at(100, 742, "Title"),
+            "hidden text": text_at(100, 742, SENTENCE, "3 Tr"),
+            "images": sentence + "q 400 0 0 400 50 50 cm /Im1 Do Q",
+            "too many drawings": sentence + "0 0 m 9 9 l S\n" * 1001,
+        }
+        for expected, content in cases.items():
+            self.assertEqual(self.read(content), (None, expected))
+
+    def test_small_logo_is_allowed(self):
+        lines, _ = self.read(text_at(100, 742, SENTENCE) + "q 40 0 0 40 50 50 cm /Im1 Do Q")
+        self.assertEqual(len(lines), 1)
+
+    def test_garbled_text(self):
+        good = [
+            "本公司董事會決議通過一一三年度第三季財務報告，每股盈餘為新台幣二點五元。",
+            "本公司董事会决议通过二〇二四年第三季度财务报告，每股收益为人民币二元。",
+            SENTENCE,
+        ]
+        for text in good:
+            self.assertIsNone(documents.garbled_reason(text), text)
+        bad = {
+            "unmapped characters": "\ue001\ue002\ue003" * 10,
+            "implausible Han characters": "".join(chr(0x4E00 + 97 * i) for i in range(200)),
+            "wrong encoding": good[1].replace("〇", "零").encode("gb2312").decode("latin-1"),
+            "mostly symbols": "".join(chr(33 + i % 14) for i in range(60)),
+        }
+        for reason, text in bad.items():
+            self.assertEqual(documents.garbled_reason(text), reason)
+        self.assertEqual(documents.garbled_reason(SENTENCE, unmapped=5), "unmapped characters")
+
+
+class PdfSourceTest(unittest.TestCase):
+    def test_reported_size_is_the_rendered_size(self):
+        source = documents.PdfSource(make_pdf("", page_extra="/Rotate 90"), 100)
+        self.addCleanup(source.close)
+        height, width = source.image(0).shape[:2]
+        self.assertEqual(source.size(0), (width, height))
+        self.assertAlmostEqual(source.image(0, 2.0).shape[1], width * 2, delta=2)
+
+    def test_page_limit(self):
+        with self.assertRaisesRegex(documents.PageLimitError, "3 pages; at most 2"):
+            documents.PdfSource(make_pdf("", pages=3), 2)
+        self.assertEqual(len(documents.PdfSource(make_pdf("", pages=3), 0)), 3)
+
+
+class Item(dict):
+    """像 PaddleX 的 OCRResult。"""
+
+    @property
+    def json(self):
+        return {"res": {**self, "page_index": None}}
+
+
+def item(text, score):
+    return Item(rec_texts=[text], rec_scores=[score], rec_boxes=[[20, 40, 60, 80]], dt_polys=[])
+
+
+class FakePipeline:
+    def __init__(self, *items):
+        self.items, self.calls = list(items), []
+
+    @contextlib.contextmanager
+    def session(self):
+        yield
+
+    def predict(self, image, **options):
+        self.calls.append((image.shape, options))
+        return self.items.pop(0)
+
+    try_predict = predict
+
+
+class FakeSource:
+    def __init__(self, pages, fail_at=None):
+        self.pages, self.fail_at, self.prepared = pages, fail_at, 0
+
+    def __len__(self):
+        return self.pages
+
+    def text(self, index):
+        return (None, "test") if index % 2 else ([(f"text {index}", (1, 2, 3, 4))], None)
+
+    def image(self, index, zoom=1.0):
+        if index == self.fail_at:
+            raise ValueError("broken page")
+        self.prepared += zoom == 1.0
+        return np.zeros((int(100 * zoom), int(80 * zoom), 3), np.uint8)
+
+
+class ProcessTest(unittest.TestCase):
+    def run_pages(self, pipeline, source, use_text=False, retry=0.02):
+        return ocr_api.process(pipeline, source, {}, use_text, retry)
+
+    def test_only_one_page_is_prepared_ahead(self):
+        source, ahead = FakeSource(20), []
+
+        class Pipeline(FakePipeline):
+            def predict(self, image, **options):
+                ahead.append(source.prepared - len(ahead))
+                return item("x", 0.99)
+
+        self.assertEqual(len(self.run_pages(Pipeline(), source)), 20)
+        self.assertLessEqual(max(ahead), 2)  # 目前這頁和下一頁
+
+    def test_text_pages_skip_ocr_and_keep_the_order(self):
+        pipeline = FakePipeline(item("ocr 1", 0.99), item("ocr 3", 0.99))
+        pages = self.run_pages(pipeline, FakeSource(4), use_text=True)
+        self.assertEqual(
+            [p["prunedResult"]["rec_texts"][0] for p in pages], ["text 0", "ocr 1", "text 2", "ocr 3"]
+        )
+        self.assertEqual([p["textSource"] for p in pages], ["textLayer", "ocr"] * 2)
+
+    def test_better_retry_is_kept_in_the_coordinates_of_the_page(self):
+        pipeline = FakePipeline(item("abcd", 0.5), item("abcde", 0.95))
+        page = self.run_pages(pipeline, FakeSource(1))[0]
+        self.assertEqual(page["prunedResult"]["rec_texts"], ["abcde"])
+        self.assertEqual(page["prunedResult"]["rec_boxes"], [[10, 20, 30, 40]])
+        self.assertEqual((page["retried"], page["needsReview"]), (True, False))
+        self.assertEqual(pipeline.calls[1][0], (200, 160, 3))
+        self.assertEqual(pipeline.calls[1][1]["text_det_limit_side_len"], 2560)
+
+    def test_worse_or_shorter_retry_is_dropped(self):
+        for second in (item("abcd", 0.4), item("a", 0.99), item("", 0.0), None):  # None = VRAM 不足
+            page = self.run_pages(FakePipeline(item("abcd", 0.5), second), FakeSource(1))[0]
+            self.assertEqual(page["prunedResult"]["rec_texts"], ["abcd"])
+            self.assertEqual(page["prunedResult"]["rec_boxes"], [[20, 40, 60, 80]])
+            self.assertTrue(page["needsReview"])
+
+    def test_no_retry_when_off_or_confident(self):
+        page = self.run_pages(FakePipeline(item("abcd", 0.5)), FakeSource(1), retry=0)[0]
+        self.assertEqual((page["retried"], page["needsReview"]), (False, True))
+        page = self.run_pages(FakePipeline(item("abcd", 0.9)), FakeSource(1))[0]
+        self.assertEqual((page["retried"], page["needsReview"]), (False, False))
+
+    def test_unreadable_page_is_a_client_error(self):
+        with self.assertRaises(ocr_api.HTTPException) as caught:
+            self.run_pages(FakePipeline(item("x", 0.99)), FakeSource(2, fail_at=1))
+        self.assertEqual(caught.exception.status_code, 422)
+
+
+class CacheTest(unittest.TestCase):
+    def test_key_depends_on_file_and_options(self):
+        key = ocr_api.ResultCache.key
+        self.assertEqual(key(b"a", {"x": 1, "y": 2}), key(b"a", {"y": 2, "x": 1}))
+        self.assertNotEqual(key(b"a", {"x": 1}), key(b"b", {"x": 1}))
+        self.assertNotEqual(key(b"a", {"x": 1}), key(b"a", {"x": 2}))
+
+    def test_oldest_unused_result_goes_first(self):
+        noise = [np.random.default_rng(i).bytes(500).hex() for i in range(3)]
+        cache = ocr_api.ResultCache(1400)
+        cache.put("a", {"v": noise[0]})
+        cache.put("b", {"v": noise[1]})
+        self.assertEqual(cache.get("a"), {"v": noise[0]})
+        cache.put("c", {"v": noise[2]})
+        self.assertIsNone(cache.get("b"))
+        self.assertIsNotNone(cache.get("a"))
+        status = cache.status()
+        self.assertLessEqual(status["bytes"], 1400)
+        self.assertEqual((status["entries"], status["hits"], status["misses"]), (2, 2, 1))
+
+    def test_too_large_result_is_not_stored(self):
+        cache = ocr_api.ResultCache(10)
+        cache.put("a", {"v": "x" * 100})
+        self.assertEqual(cache.status()["entries"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

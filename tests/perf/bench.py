@@ -89,6 +89,8 @@ def main() -> int:
     ap.add_argument("-n", "--requests", type=int, default=5, help="每個併發數送幾個請求")
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--container", default="paddleocr")
+    ap.add_argument("--options", type=json.loads, default={}, metavar="JSON",
+                    help='附加的請求參數，例如 \'{"useTextLayer": false}\'')
     ap.add_argument("--min-pps", type=float, default=0, help="每秒頁數下限")
     ap.add_argument("--max-p95", type=float, default=math.inf, help="P95 延遲上限（秒）")
     ap.add_argument("--json", type=Path, help="另存結果，供前後版本比較")
@@ -98,6 +100,8 @@ def main() -> int:
         "file": base64.b64encode(args.file.read_bytes()).decode(),
         "fileType": 0 if args.file.suffix.lower() == ".pdf" else 1,
         "visualize": False,
+        "useCache": False,  # 每次都要真的處理
+        **args.options,
     }).encode()
     warmup, pages, reference = call(args.url, body, args.timeout)
     before = status(args.url)
