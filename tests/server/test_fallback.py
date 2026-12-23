@@ -123,7 +123,7 @@ class FallbackTest(unittest.TestCase):
         self.assertTrue(status["fallbackActive"])
         self.assertEqual(status["lastGpuError"], "CUDA error(803)")
 
-    def test_strict_gpu_raises(self):
+    def test_without_fallback_the_error_is_raised(self):
         p = self.make(fallback=False)
         self.fakes.gpu_errors = [OOM]
         with self.assertRaises(MemoryError):
