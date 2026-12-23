@@ -6,6 +6,7 @@
 |------|------|------|
 | `usage/` 使用方式 | [API_USAGE.md](usage/API_USAGE.md) | `run.sh` 指令、`/ocr` 請求與回應格式、curl / Python 範例、效能參數、常見錯誤 |
 | | [ZH_TESTING.md](usage/ZH_TESTING.md) | 中文測試資料放哪裡、現有測試集、評估指令與目前結果 |
+| | [QUALITY_PERF_TESTING.md](usage/QUALITY_PERF_TESTING.md) | 轉檔品質與效能怎麼測、門檻、結果怎麼判讀 |
 | `ops/` 維運程序 | [REMOTE_DEPLOY.md](ops/REMOTE_DEPLOY.md) | 遠端 GPU 主機的第一次部署、更新重建、離線搬運、回退、已知陷阱 |
 | | [DRIVER_UPGRADE_CUDA13.md](ops/DRIVER_UPGRADE_CUDA13.md) | NVIDIA driver 升級到 580（CUDA 13）的步驟與回退 |
 | `reports/` 實測紀錄 | [RESOURCE_USAGE.md](reports/RESOURCE_USAGE.md) | 磁碟、RAM、VRAM 用量與處理速度實測，含調校前後 A/B 對照 |
@@ -14,6 +15,7 @@
 | | [MEMORY_TUNING.md](analysis/MEMORY_TUNING.md) | 記憶體花在哪裡、降低峰值的方法、已實作的回收機制、容量估算 |
 | | [CONCURRENCY_DESIGN.md](analysis/CONCURRENCY_DESIGN.md) | 多文件併發處理：頁數與記憶體實測、大檔落地與 429 准入、記憶體預算式佇列（尚未實作） |
 | | [PERFORMANCE.md](analysis/PERFORMANCE.md) | 各階段耗時、有效的加速方法（GPU 取最大值、FP16）、CPU 模式慢多少、Rust 改寫評估、image 瘦身、閒置卸載模型 |
+| | [NATIVE_REWRITE.md](analysis/NATIVE_REWRITE.md) | 用 C++ / Rust 改寫的效益估算、SWOT、決策條件，以及其他改進方向 |
 | | [OCR_SERVICE_READINESS.md](analysis/OCR_SERVICE_READINESS.md) | 原始 Docker 設定能否啟動 PDF OCR 服務的審查（已修正，保留為紀錄） |
 
 建置與執行用的檔案（`Dockerfile`、`docker-compose.yml`、`.env.example`、`*.sh`、`server/`、`config/`）不在 docs 裡。

@@ -54,7 +54,7 @@ image 內放了 NVIDIA 官方的 stub（約 70 KB 的空殼函式庫），只在
 
 設計重點：
 
-- **`gpu` 是嚴格模式，不降級**，有問題就報錯。這與「使用者特別指定某一種」的語意一致
+- **只有 `auto` 與 `cpu` 兩種模式**，沒有「只准用 GPU」。GPU 不能用時服務仍可用，代價是變慢，所以要監控 `/status`
 - **啟動測試放在獨立程序**：驅動不合時 Paddle 可能直接中止程序，Python 攔不到，在服務內測試會讓容器反覆重啟
 - **重試間隔會加倍**：降級後 60 秒（`OCR_GPU_RETRY_SECONDS`）再試 GPU，連續失敗就加倍，最長 30 分鐘；GPU 成功一次後恢復成 60 秒。
   重試發生在下一個請求進來時，沒有請求就不會佔用 GPU
@@ -74,10 +74,9 @@ curl -s http://localhost:8866/status
 | 情境 | 結果 |
 |------|------|
 | 限制 VRAM 為 330 MiB，處理中 OOM（`auto`） | 請求在 CPU 完成，回 `200`；第一次 24.5 秒（含失敗、載入 CPU 模型），之後 8.1 秒 |
-| 同樣限制（`gpu`） | 回 `500`，不降級 |
 | 佔滿 VRAM → 釋放 | 第一次重試仍失敗、留在 CPU；釋放後回到 GPU。三種狀態的辨識文字完全相同 |
 | 驅動損壞（`nvidia-smi` 正常但 CUDA 不能用） | 啟動時改用 CPU，`/status` 顯示原因 |
-| Docker 沒有 nvidia runtime（以假的 `docker` 指令模擬） | `auto` 改用 CPU 設定啟動；`gpu` 報錯 |
+| Docker 沒有 nvidia runtime（以假的 `docker` 指令模擬） | 改用 CPU 設定啟動 |
 | GPU 正常時 | CER 0.07%，與之前相同 |
 
 單元測試：`tests/server/test_fallback.py`（9 項，不需要 GPU 與模型）。
@@ -123,17 +122,18 @@ curl -s http://localhost:8866/status
 | 加大辨識 batch 會更快 | 6 → 16 沒有差別，個別文字反而改變 |
 | FP16 一定要搭配 TensorRT | Paddle 原生支援 |
 | 卸載模型能降低 RAM | 不會。剩下的是 Paddle 與 CUDA 函式庫本身 |
-| 用 Rust 改寫能大幅加速 | 可改寫的 CPU 部分只佔約 17%，理論上限約 1.2 倍（推估，沒有實作） |
+| 用 Rust 改寫能大幅加速 | 可改寫的 CPU 部分只佔約 17%，理論上限約 1.2 倍（推估，沒有實作）。GPU 更快時佔比會上升，見 [NATIVE_REWRITE.md](NATIVE_REWRITE.md) |
 
 ## 6. 後續工作
 
 | 優先 | 工作 | 原因 | 完成標準 |
 |------|------|------|---------|
-| 1 | 在正式 GPU 主機部署並重測 | 所有數據都來自筆電 GPU | `./run.sh test`、`eval_ocr.py` 通過，更新 [RESOURCE_USAGE.md](../reports/RESOURCE_USAGE.md) |
+| 1 | 在正式 GPU 主機部署並重測 | 所有數據都來自筆電 GPU | 依 [QUALITY_PERF_TESTING.md](../usage/QUALITY_PERF_TESTING.md) 測試，更新 [RESOURCE_USAGE.md](../reports/RESOURCE_USAGE.md) |
 | 1 | 用真實中文文件評估 | 現有測試集是程式產生的，比真實掃描件乾淨 | `data/zh-real/` 有數十頁含標準答案的文件，訂出可接受的 CER |
 | 1 | 決定存取控制 | API 沒有驗證與 TLS，連得到 port 的人都能用 | 反向代理加上驗證，或只綁定內網 |
 | 2 | 監控 `/status` | 降級後服務仍正常，只是慢，不看就不會發現 | `fallbackActive` 為 true 時告警 |
-| 2 | 佇列與 Gateway | 大檔擋住小檔、頁數推高 RAM、沒有背壓 | [CONCURRENCY_DESIGN.md](CONCURRENCY_DESIGN.md) 第 8 節 |
+| 2 | 有文字層的 PDF 頁直接取文字；支援指定頁碼範圍 | 電子檔不必 OCR；RAM 峰值不隨頁數增加 | 結果與整份處理相同，100 頁 RAM 峰值接近 10 頁 |
+| 2 | 佇列與 Gateway（呼叫端自己有佇列時不需要） | 大檔擋住小檔、頁數推高 RAM、沒有背壓 | [CONCURRENCY_DESIGN.md](CONCURRENCY_DESIGN.md) 第 8 節 |
 | 2 | 在真的沒有 GPU 的主機上測試 | 目前只在有 GPU 的機器上模擬 | `auto` 能啟動並完成辨識 |
 | 3 | 決定要不要用 small 模型 | 約再快 2.3 倍，但準確率需要真實文件佐證 | 真實文件的 CER 差異可接受 |
 | 3 | 渲染與推論重疊 | 最多省約 2.4 秒 / 10 頁（推估），整份 PDF 不必同時在 RAM | 結果不變、峰值下降 |

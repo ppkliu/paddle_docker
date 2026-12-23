@@ -5,6 +5,7 @@ PaddleOCR 3.8 + PaddlePaddle 3.2 GPU 版，Ubuntu 24.04 + CUDA 12.6.3。
 
 - 使用方式、API 參數、效能調校：[docs/usage/API_USAGE.md](docs/usage/API_USAGE.md)
 - 遠端部署、重建、離線搬運、回退：[docs/ops/REMOTE_DEPLOY.md](docs/ops/REMOTE_DEPLOY.md)
+- 品質與效能測試：[docs/usage/QUALITY_PERF_TESTING.md](docs/usage/QUALITY_PERF_TESTING.md)
 - 資源用量實測：[docs/reports/RESOURCE_USAGE.md](docs/reports/RESOURCE_USAGE.md)
 - 優化手法、問題根因與後續工作：[docs/analysis/OPTIMIZATION_REPORT.md](docs/analysis/OPTIMIZATION_REPORT.md)
 - 記憶體調校、多文件併發設計：[docs/analysis/](docs/analysis/)
@@ -100,7 +101,7 @@ curl -fsS -X POST http://localhost:8866/ocr \
 |------|------|----------|
 | `config/OCR.yaml` | pipeline 預設：偵測縮放（最長邊 1600）、要載入哪些模型（預設不載入 UVDoc 展平） | `./run.sh restart` |
 | `.env` 的 `OCR_PIPELINE_CONFIG` | 改用其他 yaml；設 `OCR` 會回到 PaddleX 官方原始預設 | `./run.sh restart` |
-| `.env` 的 `OCR_DEVICE` | `auto`（預設）用 GPU，沒有 GPU 或 GPU 出錯時自動改用 CPU；`gpu` / `cpu` 強制指定 | `./run.sh restart` |
+| `.env` 的 `OCR_DEVICE` | `auto`（預設）用 GPU，沒有 GPU 或 GPU 出錯時自動改用 CPU；`cpu` 強制用 CPU | `./run.sh restart` |
 | `.env` 的 `OCR_GPU_RETRY_SECONDS` | 因 GPU 出錯改用 CPU 後，幾秒後再試 GPU，預設 `60`；連續失敗時每次加倍，最長 30 分鐘 | `./run.sh restart` |
 | `.env` 的 `OCR_PRECISION` | `auto`（預設）GPU 用 FP16；`fp32` 用原始精度。CPU 一律 FP32 | `./run.sh restart` |
 | `.env` 的 `OCR_DEVICE_ARGMAX` | `1`（預設）辨識結果在 GPU 上取最大值，結果相同、較快；`0` 為 PaddleX 原始做法 | `./run.sh restart` |
@@ -122,7 +123,6 @@ curl -fsS -X POST http://localhost:8866/ocr \
 | `OCR_DEVICE` | 有 GPU 的主機 | GPU 出錯時（例如 VRAM 不足） | 沒有 GPU 的主機 |
 |--------------|--------------|------------------------------|----------------|
 | `auto`（預設） | GPU | 自動改用 CPU，失敗的請求在 CPU 重跑；之後自動再試 GPU | CPU，log 會有警告 |
-| `gpu` | GPU | 該請求回 `500`，不降級 | 報錯並結束 |
 | `cpu` | CPU，不佔用 GPU | — | CPU |
 
 ```bash
@@ -131,7 +131,7 @@ OCR_DEVICE=cpu ./run.sh start   # 這次指定 CPU（優先於 .env）
 curl -s http://localhost:8866/status   # 目前用哪個裝置、是否已降級、原因
 ```
 
-- **降級後 `/health` 仍是正常的，只是慢約 10 倍**。請監控 `/status` 的 `fallbackActive`；寧可失敗也不要變慢時，設 `OCR_DEVICE=gpu`
+- **降級後 `/health` 仍是正常的，只是慢約 10 倍**。請監控 `/status` 的 `fallbackActive`
 - 啟動時就判定 GPU 不能用（驅動問題）的話，修好後要 `./run.sh restart` 才會回到 GPU
 - 不透過 `run.sh`、直接用 compose 時，沒有 GPU 的主機要疊加 CPU 設定：
   `docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d`（需要 Compose 2.24 以上）

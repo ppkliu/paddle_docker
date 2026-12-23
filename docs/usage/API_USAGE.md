@@ -130,5 +130,5 @@ for i, page in enumerate(resp["result"]["ocrResults"], 1):
 | `500 Internal server error`（帶了 `useDocUnwarping: true`） | 服務沒有載入 UVDoc，見第 3 節 |
 | `422`，訊息是 `PDF has N pages; at most M per request` | 超過 `OCR_MAX_PAGES`，把 PDF 切小再送，或調高上限 |
 | 閒置一段時間後，第一個請求比較慢 | 模型閒置 `OCR_IDLE_UNLOAD_SECONDS` 秒（預設 600）後會卸載，要重新載入，約多 2 秒。設 `0` 可關閉 |
-| 突然慢數倍 | GPU 出錯，已自動改用 CPU。`curl -s http://localhost:8866/status` 的 `lastGpuError` 有原因；GPU 恢復後會自動切回。不想降級就設 `OCR_DEVICE=gpu` |
+| 突然慢數倍 | GPU 出錯，已自動改用 CPU。`curl -s http://localhost:8866/status` 的 `lastGpuError` 有原因；GPU 恢復後會自動切回 |
 | 結果是空陣列 | `fileType` 填錯（PDF 填成 1），或頁面是空白 / 純圖 |

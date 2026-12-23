@@ -85,7 +85,7 @@ oneDNN、10 執行緒，與同一台機器的筆電 GPU（FP32、尚未套用 A 
 - 與現行 GPU 設定（A + B）相比，medium 的差距約 10 倍。伺服器 GPU 通常更快，差距會更大（未實測）
 - 準確率與 GPU 相同。RAM 峰值約 1.3 GiB（small）到 2.0 GiB（medium），量測時每次只送 2–7 頁
 - **只有 CPU 時建議用 small 模型**。方法 A 在 CPU 上沒有明顯幫助，因為沒有跨裝置搬移
-- **同一個 image 可以跑 GPU 或 CPU**，用 `OCR_DEVICE` 控制（`auto` / `gpu` / `cpu`），見 [README](../../README.md#gpu-與-cpu)。
+- **同一個 image 可以跑 GPU 或 CPU**，用 `OCR_DEVICE` 控制（`auto` / `cpu`），見 [README](../../README.md#gpu-與-cpu)。
   GPU 版 Paddle 一載入就需要驅動的 `libcuda.so.1`；沒有 GPU 時，`select-gpu.sh` 改用 image 內 NVIDIA 官方的 stub
   （約 70 KB 的空殼函式庫），所以不必另裝一份 CPU 版 Paddle
 - 只在 CPU 主機部署、又在意 image 大小時，可另建只裝 CPU 版 `paddlepaddle` 的 image，測試版約 1.7 GB（目前是 5.7 GB）
@@ -192,7 +192,7 @@ oneDNN、10 執行緒，與同一台機器的筆電 GPU（FP32、尚未套用 A 
 - **RAM 不會降**：剩下的是 Paddle、CUDA 函式庫與執行緒的記憶體，不是模型
 - `/health` 不會重置計時，也不會觸發載入，卸載期間仍回報 `Healthy`
 - 卸載與推論在同一條 worker 執行緒執行，不會互相衝突。卸載期間同時進來的請求會排隊，只載入一次
-- 共用 GPU 時要注意：卸載後空出來的 VRAM 可能被別的程式用掉，重新載入失敗時，`OCR_DEVICE=auto` 會改用 CPU，`gpu` 會回 `500`、下一個請求再試一次
+- 共用 GPU 時要注意：卸載後空出來的 VRAM 可能被別的程式用掉，重新載入失敗時會改用 CPU，之後再試 GPU
 - `PADDLE_PDX_SERVING_SERIAL_PIPELINE_CALLS=False` 時不會卸載，因為沒有單一 worker 執行緒可以保證安全
 
 驗證：連續 5 次卸載與載入，RAM 與 VRAM 都沒有累積；卸載狀態下同時送 3 個請求都成功；重新載入後中文 CER 不變。

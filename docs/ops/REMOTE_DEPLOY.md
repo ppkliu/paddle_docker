@@ -13,21 +13,65 @@ df -h /var/lib/docker                                        # 至少 10 GB 可�
 
 driver 低於 550 時，依 [../../README.md](../../README.md) 的「CUDA 版本對照」調整 `.env`。
 
-## 1. 第一次部署（遠端可連外網）
+## 1. 從 GitHub 安裝（遠端可連外網）
+
+以下步驟適用全新安裝；主機上已有舊版時，先做 1.1。
 
 ```bash
+# 步驟 1：登入並檢查前置條件（第 0 節的指令都要通過）
 ssh <user>@<host>
 cd <部署目錄>
+
+# 步驟 2：取得程式
 git clone https://github.com/ppkliu/paddle_docker.git
 cd paddle_docker
-cp .env.example .env            # 依主機調整（port、GPU 挑選、模型來源）
-./build.sh                      # 約 20–30 分鐘，主要在下載 base image 與 Paddle wheel
-./run.sh start                  # 第一次會下載約 200 MB 模型到 ./models
-./run.sh status
-./run.sh test                   # 2 頁測試 PDF，兩頁都應印出文字
+
+# 步驟 3：設定。多數情況只需要看 PADDLEOCR_PORT，其他用預設即可
+cp .env.example .env
+
+# 步驟 4：建置（約 20–30 分鐘，主要在下載 base image 與 Paddle wheel）
+./build.sh
+
+# 步驟 5：啟動。第一次會下載約 200 MB 模型到 ./models
+./run.sh start
+until curl -fs http://localhost:8866/health; do sleep 5; done; echo
+
+# 步驟 6：確認用的是 GPU：device 是 gpu:0、fallbackActive 是 false
+curl -s http://localhost:8866/status; echo
+
+# 步驟 7：確認結果正確（2 頁測試 PDF 都有文字；整體 CER 約 0.07%）
+./run.sh test
+python3 tests/zh/eval_ocr.py
+
+# 步驟 8：量測這台主機的效能並留存（檔案自備，約 10 頁）
+python3 tests/perf/bench.py <你的.pdf> -c 1 2 -n 10 --json bench-$(date +%F).json
 ```
 
-私有 repo 需先在遠端 `gh auth login`，或改用 SSH 網址 clone。
+- 步驟 6 顯示 `cpu` 時：`lastGpuError` 有原因，也可以看 `docker logs paddleocr 2>&1 | grep select-gpu`。修好後 `./run.sh restart`
+- 主機重開機後，容器會跟著 Docker 自動啟動（`restart: unless-stopped`），前提是 Docker 服務有設為開機啟動
+- **服務沒有驗證機制**，能連到這個 port 的人都能使用。請用防火牆限制來源，不要直接對外開放
+
+### 1.1 移除舊版後重新安裝
+
+保留舊目錄當備份，確認新版正常後再處理。
+
+```bash
+cd <部署目錄>/paddle_docker              # 舊的安裝位置，目錄名稱可能不同
+./run.sh stop || docker rm -f paddleocr  # 舊版的容器一定要先移除，否則名稱會衝突
+docker tag paddleocr:latest paddleocr:prev
+cd .. && mv paddle_docker paddle_docker.old
+
+# 執行第 1 節的步驟 2 與步驟 3，之後把舊的模型與資料搬過來，省去重新下載：
+mv ../paddle_docker.old/models ../paddle_docker.old/data .
+diff ../paddle_docker.old/.env .env      # 把自訂過的值（例如 port）改到新的 .env
+
+# 接著執行步驟 4 到 8
+```
+
+- 模型要用 `mv`，不要用 `cp`：裡面有容器以 root 建立的檔案，一般帳號不能讀，`cp` 會失敗
+- 舊 `.env` 不要整份覆蓋新的。`OCR_DEVICE` 現在只接受 `auto` 與 `cpu`，設成 `gpu` 會無法啟動
+- 要回到舊版：在新目錄 `./run.sh stop`，把 `models`、`data` 搬回 `paddle_docker.old`，
+  `docker tag paddleocr:prev paddleocr:latest`，再到舊目錄 `./run.sh start`
 
 ## 2. 程式更新後重建（日常流程）
 
@@ -99,7 +143,6 @@ git checkout <上一個可用的 commit> -- docker-compose.yml .env.example   # 
   重跑 `./build.sh`，已完成的 layer 會走快取。
 - **GPU 出錯時會自動改用 CPU**（`OCR_DEVICE=auto`，預設）：服務看起來正常但慢約 10 倍。
   部署後用 `curl -s http://localhost:8866/status` 確認 `device` 是 `gpu:0`、`fallbackActive` 是 `false`，並納入監控。
-  寧可失敗也不要變慢時，在 `.env` 設 `OCR_DEVICE=gpu`。
 - **`.env` 裡舊的 `CUDNN_TAG`**：2026-12-23 起改用 `BASE_FLAVOR`（預設 `base`），舊變數會被忽略，不影響建置。
   build 時若出現「沒有帶 nvidia-cudnn」，表示這個 Paddle 版本要用 `BASE_FLAVOR=cudnn-runtime`。
 - **換模型或升級 Paddle 後出現 `cannot open shared object file`**：可能是被 `PRUNE_UNUSED_LIBS` 刪掉的函式庫
