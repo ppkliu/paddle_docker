@@ -49,7 +49,10 @@ python3 tests/perf/bench.py <你的.pdf> -c 1 2 -n 10 --json bench-$(date +%F).j
 
 - 步驟 6 顯示 `cpu` 時：`lastGpuError` 有原因，也可以看 `docker logs paddleocr 2>&1 | grep select-gpu`。修好後 `./run.sh restart`
 - 主機重開機後，容器會跟著 Docker 自動啟動（`restart: unless-stopped`），前提是 Docker 服務有設為開機啟動
-- **服務沒有驗證機制**，能連到這個 port 的人都能使用。請用防火牆限制來源，不要直接對外開放
+- **預設沒有驗證**，能連到這個 port 的人都能使用。建議在 `.env` 設 `OCR_API_KEY`（用 `openssl rand -hex 32` 產生），
+  再 `./run.sh restart`；之後呼叫要帶 `Authorization: Bearer <key>`，步驟 7、8 的 Python 工具要先 `export OCR_API_KEY=<key>`
+- 金鑰以 HTTP 明文傳送。跨網段時請放在 HTTPS 反向代理後面，並用防火牆限制來源
+- 想在 GPU 失效時收到通知，設 `OCR_ALERT_WEBHOOK`（Slack、Mattermost 的 webhook 可直接用）。用 `./run.sh logs` 看有沒有送出失敗
 
 ### 1.1 移除舊版後重新安裝
 

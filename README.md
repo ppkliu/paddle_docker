@@ -68,11 +68,12 @@ cp .env.example .env
 
 ## API
 
-服務由 `server/` 提供：PaddleX serving，加上逐頁處理、文字層直讀、低分重跑、結果快取與記憶體回收。完整說明見 [docs/usage/API_USAGE.md](docs/usage/API_USAGE.md)。
+服務由 `server/` 提供：PaddleX serving，加上逐頁處理、文字層直讀、低分重跑、段落合併、版面與表格辨識、結果快取、存取控制與記憶體回收。完整說明見 [docs/usage/API_USAGE.md](docs/usage/API_USAGE.md)。
 
 | 端點 | 方法 | 說明 |
 |------|------|------|
 | `/health` | GET | 健康檢查 |
+| `/status` | GET | 目前的裝置、是否已改用 CPU、請求數、快取 |
 | `/ocr` | POST | OCR 識別，**JSON** 請求（不是 multipart） |
 
 請求格式：
@@ -85,6 +86,8 @@ cp .env.example .env
 - `visualize`：服務端預設會附上視覺化圖片（每頁 3 張 base64），只要文字時請帶 `false`
 - 其他可選參數：`useDocOrientationClassify`、`useDocUnwarping`、`useTextlineOrientation`、
   `textDetLimitSideLen`、`textRecScoreThresh`、`visualize` 等
+- `pages: "1-5,8"` 只處理指定的頁；`mergeLines: true` 合併成段落；`layout: true` 回傳含表格的 markdown（要先設 `OCR_LAYOUT=1`）
+- 有設定 `OCR_API_KEY` 時，要帶 `Authorization: Bearer <key>`
 - 回應：`result.ocrResults[]` 每頁一筆，文字在 `prunedResult.rec_texts`，框在 `prunedResult.rec_boxes`
 
 ```bash
@@ -112,6 +115,12 @@ curl -fsS -X POST http://localhost:8866/ocr \
 | `.env` 的 `OCR_TEXT_LAYER` | `1`（預設）PDF 頁有可信的文字層時直接取文字，不做 OCR；`0` 一律 OCR | `./run.sh restart` |
 | `.env` 的 `OCR_RETRY_LOW_RATIO` | 低分文字佔一頁字數的比例達到這個值就用更高解析度重跑，預設 `0.02`，`0` 關閉 | `./run.sh restart` |
 | `.env` 的 `OCR_CACHE_MB` | 結果快取的記憶體上限，預設 `64`，`0` 關閉 | `./run.sh restart` |
+| `.env` 的 `OCR_PAGES_IN_PROGRESS` | 同時處理幾頁，讓 CPU 準備與 GPU 推論重疊，預設 `2`；`1` 關閉。CPU 模式固定一頁 | `./run.sh restart` |
+| `.env` 的 `OCR_LAYOUT` | `1` 允許版面與表格辨識，預設 `0`。第一次使用時下載約 850 MB 模型，載入後多用約 1.4 GB VRAM | `./run.sh restart` |
+| `.env` 的 `OCR_API_KEY` | API 金鑰，預設留空不驗證。`/health` 與 `/status` 不需要金鑰 | `./run.sh restart` |
+| `.env` 的 `OCR_MAX_FILE_MB` | 單一檔案大小上限，預設 `100`，超過回 `413`；`0` 不限 | `./run.sh restart` |
+| `.env` 的 `OCR_MAX_REQUESTS` | 同時接受幾個請求（含排隊中的），預設 `8`，超過回 `429`；`0` 不限 | `./run.sh restart` |
+| `.env` 的 `OCR_ALERT_WEBHOOK` | GPU 失效改用 CPU、以及恢復時，POST 通知到這個網址，預設留空 | `./run.sh restart` |
 | `.env` 的 `PADDLE_PDX_PDF_RENDER_SCALE` | PDF 渲染倍率，預設 `2.0`；調低可省 RAM，但小字辨識率會下降 | `./run.sh restart` |
 
 相對官方預設，縮小偵測尺寸讓 10 頁 A4 快約 7 倍；FP16 與 GPU 取最大值再快約 1.6 倍。
@@ -135,11 +144,12 @@ OCR_DEVICE=cpu ./run.sh start   # 這次指定 CPU（優先於 .env）
 curl -s http://localhost:8866/status   # 目前用哪個裝置、是否已降級、原因
 ```
 
-- **降級後 `/health` 仍是正常的，只是慢約 10 倍**。請監控 `/status` 的 `fallbackActive`
+- **降級後 `/health` 仍是正常的，只是慢約 10 倍**。請設定 `OCR_ALERT_WEBHOOK` 接收通知，或監控 `/status` 的 `fallbackActive`
 - 啟動時就判定 GPU 不能用（驅動問題）的話，修好後要 `./run.sh restart` 才會回到 GPU
 - 不透過 `run.sh`、直接用 compose 時，沒有 GPU 的主機要疊加 CPU 設定：
   `docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d`（需要 Compose 2.24 以上）
-- 直接用 `docker run` 時，加 `--gpus all` 就會用 GPU，不加就用 CPU
+- 直接用 `docker run` 時，加 `--gpus all` 就會用 GPU，不加就用 CPU。**一定要加 `--init`**（compose 已設定），
+  否則 Paddle 遇到致命錯誤時，服務會卡住而不會重啟
 - CPU 比 GPU 慢數倍，建議改用 small 模型，見 [docs/analysis/PERFORMANCE.md](docs/analysis/PERFORMANCE.md) 1.3 節
 
 ## 模型快取

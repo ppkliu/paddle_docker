@@ -104,7 +104,7 @@ curl -fsS -X POST http://localhost:8866/ocr \
 
 PDF 解析靠 `pypdfium2`。它已經包含在 `paddlex[ocr-core]` 與 `[serving]` 裡，不必另外安裝。
 OCR pipeline 只回文字框和辨識結果。如果需要版面、表格或 Markdown 輸出，
-要改用 `PP-StructureV3` pipeline，並安裝 `paddleocr[doc-parser]`。
+要改用 `PP-StructureV3` pipeline（已實作，見 [API_USAGE.md](../usage/API_USAGE.md) 的「版面與表格」）。
 
 ### 6. 模型下載與快取
 

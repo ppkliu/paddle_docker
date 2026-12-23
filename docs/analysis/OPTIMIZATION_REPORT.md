@@ -109,7 +109,9 @@ curl -s http://localhost:8866/status
 | 請求結束後 RAM 停在 2.0 GiB | PaddleX 的 worker 迴圈用局部變數握著上一個請求的影像，直到下一個請求才放掉 | 換掉迴圈，交出結果後立刻清掉 |
 | 頁數越多，RAM 峰值越高 | PDF 先整份渲染進 RAM 才開始辨識，100 頁達 3.82 GiB | 已改成逐頁渲染，40 頁峰值 2592 → 1561 MiB |
 | image 10.5 GB | base image 與 pip 各裝一份 CUDA 函式庫，另有用不到的函式庫 | 換 base、刪除未用函式庫 |
-| 一個大檔擋住所有人 | 單一 worker 依序處理（PaddleX 刻意如此，用來避開 Paddle 的 bug） | 尚未解決，需要佇列 |
+| 一個大檔擋住所有人 | 單一 worker 依序處理（PaddleX 刻意如此，用來避開 Paddle 的 bug） | 呼叫端用 `pages` 分批；公平排程仍需要佇列 |
+| 服務卡死，`/health` 卻正常 | Paddle 遇到致命的 CUDA 錯誤會 abort，但服務是容器的 PID 1，收不到這個訊號 | compose 加 `init: true`，程序結束後自動重啟 |
+| 忙碌時客戶端看到「連線中斷」，不是 429 | 沒讀完請求內容就回應並關閉連線 | 先讀掉並丟棄內容，再回應 |
 
 ## 5. 查證後排除的假設
 
@@ -130,10 +132,9 @@ curl -s http://localhost:8866/status
 |------|------|------|---------|
 | 1 | 在正式 GPU 主機部署並重測 | 所有數據都來自筆電 GPU | 依 [QUALITY_PERF_TESTING.md](../usage/QUALITY_PERF_TESTING.md) 測試，更新 [RESOURCE_USAGE.md](../reports/RESOURCE_USAGE.md) |
 | 1 | 用自己的業務文件評估 | 公開測試集（46 頁）不能代表實際業務 | `data/zh-real/` 有數十頁含標準答案的文件，訂出可接受的 CER |
-| 1 | 決定存取控制 | API 沒有驗證與 TLS，連得到 port 的人都能用 | 反向代理加上驗證，或只綁定內網 |
-| 2 | 監控 `/status` | 降級後服務仍正常，只是慢，不看就不會發現 | `fallbackActive` 為 true 時告警 |
-| 2 | 支援指定頁碼範圍 | 大檔可以分批，不會一直擋住別人 | 分批結果與整份處理相同 |
-| 2 | 佇列與 Gateway（呼叫端自己有佇列時不需要） | 大檔擋住小檔、頁數推高 RAM、沒有背壓 | [CONCURRENCY_DESIGN.md](CONCURRENCY_DESIGN.md) 第 8 節 |
+| 1 | 設定 `OCR_API_KEY`，對外時加 TLS | 金鑰驗證已實作，但預設關閉；HTTP 傳輸沒有加密 | 不帶金鑰回 401；跨網段時經過 HTTPS 反向代理 |
+| 2 | 設定 `OCR_ALERT_WEBHOOK` | 降級後服務仍正常，只是慢，沒有通知就不會發現 | 改用 CPU 時收到通知 |
+| 2 | 佇列與 Gateway（呼叫端自己有佇列時不需要） | 大檔擋住小檔、沒有進度與公平排程 | [CONCURRENCY_DESIGN.md](CONCURRENCY_DESIGN.md) 第 8 節 |
 | 2 | 在真的沒有 GPU 的主機上測試 | 目前只在有 GPU 的機器上模擬 | `auto` 能啟動並完成辨識 |
 | 3 | 決定要不要用 small 模型 | 約再快 2.3 倍，但準確率需要真實文件佐證 | 真實文件的 CER 差異可接受 |
 | 3 | CI | 目前靠手動執行 lint 與測試 | 每次 push 自動跑 ruff、shellcheck、單元測試 |

@@ -42,6 +42,13 @@ OCR_VISUALIZE=1 ./run.sh ocr x.pdf   # 連同視覺化圖片一起輸出（回�
 | `retryLowConfidence` | bool | 低分文字太多的頁，用更高解析度重跑。服務預設開 |
 | `useCache` | bool | 相同檔案、相同參數直接回傳上次的結果。服務預設開；`visualize: true` 時不快取 |
 
+| `pages` | string | 只處理這些頁，例如 `"1-5,8,10-"`（頁碼從 1 開始，`10-` 表示到最後一頁）。省略時處理全部 |
+| `mergeLines` | bool | 另外回傳合併好的段落（`paragraphs`），預設 `false` |
+| `layout` | bool | 版面與表格辨識，另外回傳 `markdown` 與 `blocks`，預設 `false`。服務要先設 `OCR_LAYOUT=1` |
+
+有設定 `OCR_API_KEY` 時，`/ocr` 要帶標頭 `Authorization: Bearer <key>`。`run.sh` 會讀 `.env`；
+`eval_ocr.py` 與 `bench.py` 讀環境變數，請先 `export OCR_API_KEY=...`。
+
 ### 回應
 
 ```json
@@ -51,6 +58,7 @@ OCR_VISUALIZE=1 ./run.sh ocr x.pdf   # 連同視覺化圖片一起輸出（回�
     "dataInfo": {"type": "pdf", "numPages": 10, "pages": [{"width": 2400, "height": 800}]},
     "ocrResults": [
       {
+        "page": 1,
         "prunedResult": {
           "rec_texts":  ["第一行文字", "…"],
           "rec_scores": [0.998, "…"],
@@ -64,12 +72,13 @@ OCR_VISUALIZE=1 ./run.sh ocr x.pdf   # 連同視覺化圖片一起輸出（回�
         "docPreprocessingImage": "…", "inputImage": "…"
       }
     ],
+    "totalPages": 10,
     "cached": false
   }
 }
 ```
 
-- `ocrResults` 每頁一筆，順序與 PDF 頁序相同
+- `ocrResults` 每頁一筆，順序與 PDF 頁序相同。`totalPages` 是整份檔案的頁數；`dataInfo` 只含有處理的頁
 - 文字在 `prunedResult.rec_texts`，與 `rec_scores`、`rec_boxes` 一一對應
 - 座標以 PDF **渲染後**的像素為準（預設放大 2 倍），不是 PDF point。重跑過的頁也已換算回同一座標
 
@@ -77,11 +86,73 @@ OCR_VISUALIZE=1 ./run.sh ocr x.pdf   # 連同視覺化圖片一起輸出（回�
 
 | 欄位 | 說明 |
 |------|------|
+| `page` | 在原檔中的頁碼，從 1 開始 |
 | `textSource` | `ocr`，或 `textLayer`（直接讀 PDF 的文字，`rec_scores` 固定為 1.0，沒有下面的分數） |
 | `confidence` | 依字數加權的平均分數。**區分好壞頁的能力很弱**，不要單獨拿來當門檻 |
 | `lowConfidenceRatio` | 分數低於 0.8 的行佔這頁字數的比例 |
 | `retried` | 是否用更高解析度重跑過。結果較好才採用 |
 | `needsReview` | 重跑後低分文字仍偏多，建議人工看。`false` **不保證正確**：完全漏掉的字和很有把握的錯字，分數看不出來 |
+
+| `paragraphs` | 段落陣列（`mergeLines: true` 時） |
+| `markdown`、`blocks` | 見「版面與表格」（`layout: true` 時） |
+
+### 分批處理大檔
+
+服務一次只處理一個請求，一份大檔會擋住後面的人。用 `pages` 每次處理 5–10 頁，別人的請求就能插進來，
+也能顯示進度。每一批都要重送整份檔案；檔案很大時，改用 URL 讓服務自己下載。
+
+```python
+import base64, time, requests
+
+URL, HEADERS = "http://<host>:8866/ocr", {"Authorization": "Bearer <key>"}
+
+def ocr(file, **options):
+    while True:
+        r = requests.post(URL, json={"file": file, "fileType": 0, "visualize": False, **options},
+                          headers=HEADERS, timeout=900)
+        if r.status_code != 429:          # 忙碌：等一下再送
+            break
+        time.sleep(int(r.headers.get("Retry-After", 10)))
+    body = r.json()
+    if body["errorCode"]:
+        raise RuntimeError(body["errorMsg"])
+    return body["result"]
+
+with open("big.pdf", "rb") as f:
+    data = base64.b64encode(f.read()).decode()
+
+pages, total, start, size = [], None, 1, 10
+while total is None or start <= total:
+    last = start + size - 1 if total is None else min(start + size - 1, total)
+    result = ocr(data, pages=f"{start}-{last}")
+    pages += result["ocrResults"]
+    total, start = result["totalPages"], last + 1
+```
+
+範圍的結尾可以超過最後一頁；開頭超過最後一頁則回 `422`。
+
+### 段落（`mergeLines`）
+
+依文字行的位置判斷哪些行屬於同一段，適合拿去做檢索切塊。`prunedResult` 不變，`paragraphs` 是另外加的。
+
+- 在 OmniDocBench 的 1355 頁標註資料上，同一段的行有 91% 接在一起，接起來的行有 97% 確實同段。
+  報紙、雜誌較好；**考卷較差**（召回率 48–58%、精確率 73–83%）。這是用標註的行座標測的，不含 OCR 本身的誤差
+- 不會重排多欄的順序，也不處理表格。需要的話用 `layout`
+
+### 版面與表格（`layout`）
+
+使用 PP-StructureV3，辨識文字的模型與 `/ocr` 相同。先在 `.env` 設 `OCR_LAYOUT=1` 再 `./run.sh restart`。
+
+| 欄位 | 說明 |
+|------|------|
+| `markdown` | 整頁的 markdown，依閱讀順序；標題用 `#`，表格是 HTML（含合併儲存格）。不含圖片 |
+| `blocks` | 每個區塊的 `type`（`text`、`doc_title`、`table`…）、`text`、`box` |
+
+- **一般表格可用，多層表頭的財務報表會錯位**（表頭合併錯、欄位對不上）。金額一定要核對
+- 每頁約 2–7 秒，比一般 OCR 慢。第一次使用要下載約 850 MB 模型並載入（載入約 10–20 秒）
+- 兩組模型都載入時，整張卡的 VRAM 約 1.8 GB。載入前可用 VRAM 不到 1.6 GB 時，這個功能改用 CPU，一般 OCR 不受影響
+- 不使用文字層，也不會低分重跑；不含公式、印章與圖表辨識
+- 離線主機要先在能連網的機器用過一次 `layout: true`，再複製 `./models`
 
 ### 哪些頁會直接取文字
 
@@ -149,7 +220,7 @@ for i, page in enumerate(resp["result"]["ocrResults"], 1):
 - 想回到官方原始行為：`.env` 設 `OCR_PIPELINE_CONFIG=OCR`
 - 只要文字時一律帶 `"visualize": false`：每頁會少 3 張 base64 圖片（10 頁約 28 MB）
 - 單一請求最多 `OCR_MAX_PAGES` 頁（預設 100）。RAM 不再隨頁數明顯增加，
-  但服務一次只處理一個請求，大檔會擋住後面的人；仍建議 client 把大 PDF 切成每份 5–10 頁送出
+  但服務一次只處理一個請求，大檔會擋住後面的人；仍建議用 `pages` 每次處理 5–10 頁
 
 ## 4. 常見錯誤
 
@@ -159,7 +230,12 @@ for i, page in enumerate(resp["result"]["ocrResults"], 1):
 | `/health` 一直失敗 | 第一次啟動在下載模型；看 `./run.sh logs` |
 | 請求逾時 | 頁數多；服務一次只處理一個請求（見 [../analysis/CONCURRENCY_DESIGN.md](../analysis/CONCURRENCY_DESIGN.md)），排隊時間也算在內。加大 client timeout |
 | `500 Internal server error`（帶了 `useDocUnwarping: true`） | 服務沒有載入 UVDoc，見第 3 節 |
-| `422`，訊息是 `PDF has N pages; at most M per request` | 超過 `OCR_MAX_PAGES`，把 PDF 切小再送，或調高上限 |
+| `422`，訊息是 `PDF has N pages, X requested; at most M per request` | 超過 `OCR_MAX_PAGES`，用 `pages` 分批，或調高上限 |
+| `422`，訊息是 `Invalid pages` | `pages` 格式錯誤，或頁碼超出範圍 |
+| `422`，訊息是 `Layout recognition is off` | 服務沒有設 `OCR_LAYOUT=1` |
+| `401` | 缺少金鑰或金鑰錯誤 |
+| `413` | 檔案超過 `OCR_MAX_FILE_MB` |
+| `429` | 同時的請求超過 `OCR_MAX_REQUESTS`。等 `Retry-After` 秒再送 |
 | 閒置一段時間後，第一個請求比較慢 | 模型閒置 `OCR_IDLE_UNLOAD_SECONDS` 秒（預設 600）後會卸載，要重新載入，約多 2 秒。設 `0` 可關閉 |
 | 突然慢數倍 | GPU 出錯，已自動改用 CPU。`curl -s http://localhost:8866/status` 的 `lastGpuError` 有原因；GPU 恢復後會自動切回 |
 | `422`，訊息是 `Page N cannot be read` | 那一頁損壞，無法渲染 |
