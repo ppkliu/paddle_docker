@@ -58,8 +58,14 @@ services:
       - OCR_RELEASE_MEMORY=${OCR_RELEASE_MEMORY:-1}
       # 閒置幾秒後卸載模型，下一個請求會先重新載入（0 = 不卸載）
       - OCR_IDLE_UNLOAD_SECONDS=${OCR_IDLE_UNLOAD_SECONDS:-600}
-      # 單一請求的 PDF 頁數上限，超過回 422（0 = 不限）。實測每頁多約 22 MiB RAM（A4、倍率 2.0）
+      # 單一請求的 PDF 頁數上限，超過回 422（0 = 不限）
       - OCR_MAX_PAGES=${OCR_MAX_PAGES:-100}
+      # 1 = PDF 頁有可信的文字層時直接取文字，不做 OCR
+      - OCR_TEXT_LAYER=${OCR_TEXT_LAYER:-1}
+      # 低分文字的比例達到這個值，就用更高解析度重跑該頁（0 = 不重跑）
+      - OCR_RETRY_LOW_RATIO=${OCR_RETRY_LOW_RATIO:-0.02}
+      # 結果快取的記憶體上限（MB，0 = 關閉）
+      - OCR_CACHE_MB=${OCR_CACHE_MB:-64}
       # PDF 渲染倍率（PaddleX 預設 2.0）；調低可降 RAM / VRAM，但小字辨識率會下降
       - PADDLE_PDX_PDF_RENDER_SCALE=${PADDLE_PDX_PDF_RENDER_SCALE:-2.0}
     restart: unless-stopped

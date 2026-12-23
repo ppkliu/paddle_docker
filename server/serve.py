@@ -1,6 +1,7 @@
 """OCR serving entry point.
 
-Same as `paddlex --serve --pipeline <config>`, plus GPU memory reclamation:
+PaddleX's basic serving with its /ocr handler replaced (see ocr_api.py), plus GPU memory
+reclamation:
 Paddle keeps freed GPU memory in its allocator cache, so VRAM stays at the
 historical peak after a large document. When OCR_RELEASE_MEMORY is on, every
 request ends by shrinking each predictor's memory pool and emptying Paddle's
@@ -13,8 +14,8 @@ pass and malloc_trim return the freed memory to the OS.
 
 On a GPU, detection and recognition run in FP16 (OCR_PRECISION), and the per-character
 argmax of recognition runs on the GPU (OCR_DEVICE_ARGMAX). OCR_DEVICE is
-auto or cpu. With auto, a GPU failure moves the service to the CPU and the failed request is
-run again there; GET /status shows the device in use.
+auto or cpu. With auto, a GPU failure moves the service to the CPU, where the request goes on
+from the page that failed; GET /status shows the device in use.
 
 After OCR_IDLE_UNLOAD_SECONDS without a request (default 600, 0 = never) the models are
 unloaded, and the next request loads them again before it is processed.
@@ -27,6 +28,7 @@ rejected with 422 instead of being truncated.
 
 import argparse
 import asyncio
+import contextlib
 import copy
 import gc
 import logging
@@ -35,6 +37,7 @@ import queue
 import re
 import time
 
+import ocr_api
 from paddlex import create_pipeline
 from paddlex.inference.pipelines import load_pipeline_config
 from paddlex.inference.serving.basic_serving import create_pipeline_app, run_server
@@ -204,15 +207,15 @@ def _summary(error: BaseException) -> str:
 class _ManagedPipeline:
     """Pipeline that manages its memory, its lifetime and the device it runs on.
 
-    - Memory is released after each call.
-    - The models can be unloaded while idle; the next call loads them again.
-    - With fallback on, a GPU failure moves the service to the CPU: the failed request is
-      run again there, so the client still gets its result. The GPU is tried again after
-      retry_seconds, and the wait doubles (up to 30 min) each time it fails again.
+    - One request is one session(); memory is released when it ends.
+    - The models can be unloaded while idle; the next page that needs OCR loads them again.
+    - With fallback on, a GPU failure moves the service to the CPU: the page that failed is
+      run again there and the request goes on, so the client still gets its result. A later
+      request tries the GPU again after retry_seconds, and the wait doubles (up to 30 min)
+      each time it fails again.
 
-    PaddleX's app only ever calls `predict`, which is what makes swapping the real pipeline
-    possible. predict and unload must run in the same thread (PaddleX's serial worker): that
-    is what keeps a swap from hitting a running inference, and why there is no lock here.
+    Sessions and unload must run in the same thread (PaddleX's serial worker): that is what
+    keeps a swap from hitting a running inference, and why there is no lock here.
     """
 
     MAX_RETRY_SECONDS = 1800
@@ -226,6 +229,7 @@ class _ManagedPipeline:
         self._retry_at = 0.0
         self._pipeline = None
         self._release = None
+        self._ready = False  # whether the current session has models
         self.device = device
         # Set by select-gpu.sh when the GPU failed its startup test; only a restart retries it.
         self.last_gpu_error = os.environ.get("OCR_GPU_PROBE_ERROR") or None
@@ -293,33 +297,50 @@ class _ManagedPipeline:
         self.unload()
         self._load("cpu")
 
-    def _run(self, *args, **kwargs):
+    @contextlib.contextmanager
+    def session(self):
+        """One request. The device is chosen at its first page and only a failure changes it."""
+        self._ready = False
+        failures = self.fallback_count
         try:
-            yield from self._pipeline.predict(*args, **kwargs)
+            yield self
+            if self._ready and self.fallback_count == failures and self.device == self._preferred:
+                self._retry_seconds = self._base_retry
         finally:
-            if self._release_memory:
+            if self._ready and self._release_memory:
                 self._release()
 
-    def predict(self, *args, **kwargs):
-        self._ensure_loaded()
-        if not self._fallback or self.device == "cpu":
-            yield from self._run(*args, **kwargs)
-            return
-        # Collect first: once a page has been handed out, the request cannot be run again.
-        # PaddleX's app collects all pages anyway, so this takes no extra memory.
-        results = reason = None
+    def predict(self, image, **options):
+        """The result for one page image. Only inside a session."""
+        if not self._ready:
+            self._ensure_loaded()
+            self._ready = True
+        reason = None
         try:
-            results = list(self._run(*args, **kwargs))
+            return self._predict_one(image, options)
         except Exception as e:
-            if not _is_gpu_error(e):
+            if not self._fallback or self.device == "cpu" or not _is_gpu_error(e):
                 raise
             reason = _summary(e)
-        if reason:
-            self._fall_back(reason)
-            yield from self._run(*args, **kwargs)
-        else:
-            self._retry_seconds = self._base_retry
-            yield from results
+        # Outside the except block: there, the traceback would keep the failed models alive.
+        self._fall_back(reason)
+        return self._predict_one(image, options)
+
+    def try_predict(self, image, **options):
+        """Like predict, but None if the GPU cannot do it: for work worth skipping, not moving."""
+        try:
+            return self._predict_one(image, options)
+        except Exception as e:
+            if self.device == "cpu" or not _is_gpu_error(e):
+                raise
+            log.warning("optional work skipped: %s", _summary(e))
+        if self._release:
+            self._release()
+        return None
+
+    def _predict_one(self, image, options):
+        with contextlib.closing(self._pipeline.predict([image], **options)) as results:
+            return next(results)
 
 
 def _calls_are_serial() -> bool:
@@ -413,36 +434,9 @@ def _env_int(name: str, default: int) -> int:
     return int(value) if value else default
 
 
-def _apply_page_limit(config, max_pages: int) -> None:
-    """Read every PDF page; reject (422) PDFs longer than max_pages (0 = no limit)."""
-    serving = config.get("Serving") or {}
-    extra = dict(serving.get("extra") or {})
-    extra["max_num_input_imgs"] = None  # None = no truncation
-    serving["extra"] = extra
-    config["Serving"] = serving
-    if max_pages <= 0:
-        return
-
-    import pypdfium2 as pdfium
-    from paddlex.inference.serving.infra import utils as serving_utils
-
-    original = serving_utils.read_pdf
-
-    def read_pdf(bytes_, max_num_imgs=None):
-        doc = pdfium.PdfDocument(bytes_)
-        try:
-            pages = len(doc)
-        finally:
-            doc.close()
-        if pages > max_pages:
-            # ImageTooLargeError is the one error the OCR app turns into a 422 with our message
-            raise serving_utils.ImageTooLargeError(
-                f"PDF has {pages} pages; at most {max_pages} per request (OCR_MAX_PAGES). "
-                "Split the file and send the parts."
-            )
-        return original(bytes_, max_num_imgs=max_num_imgs)
-
-    serving_utils.read_pdf = read_pdf
+def _env_float(name: str, default: float) -> float:
+    value = os.environ.get(name, "").strip()
+    return float(value) if value else default
 
 
 def main() -> None:
@@ -485,13 +479,20 @@ def main() -> None:
     )
     log.info("memory release after each request: %s", "on" if release_memory else "off")
 
-    max_pages = _env_int("OCR_MAX_PAGES", 100)
-    _apply_page_limit(config, max_pages)
-    log.info("max PDF pages per request: %s", max_pages if max_pages > 0 else "unlimited")
+    settings = ocr_api.Settings(
+        max_pages=_env_int("OCR_MAX_PAGES", 100),
+        text_layer=_env_flag("OCR_TEXT_LAYER", True),
+        retry_ratio=_env_float("OCR_RETRY_LOW_RATIO", 0.02),
+        cache_mb=_env_int("OCR_CACHE_MB", 64),
+    )
+    log.info("%s", settings)
 
     _patch_worker(pipeline, _env_int("OCR_IDLE_UNLOAD_SECONDS", 600))
     app = create_pipeline_app(pipeline, config)
-    app.get("/status", operation_id="getStatus")(pipeline.status)
+    cache = ocr_api.install(app, pipeline, settings)
+    app.get("/status", operation_id="getStatus")(
+        lambda: {**pipeline.status(), "cache": cache.status()}
+    )
     if release_memory:
         app.add_middleware(_TrimAfterResponse, trim=_post_response_trim())
     run_server(app, host=args.host, port=args.port)
