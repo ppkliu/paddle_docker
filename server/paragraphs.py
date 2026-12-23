@@ -12,6 +12,11 @@ _NEW_ITEM = re.compile(
 )
 
 
+# A line narrower than this many times its height is not continued by the next one. Such lines
+# are mostly table cells, where joining would mix the rows of a column: "51 52 53".
+MIN_WIDTH = 8
+
+
 def _wide(char: str) -> bool:
     """Characters written without spaces between words."""
     return "\u2e80" <= char <= "\u9fff" or "\uf900" <= char <= "\ufaff" or "\uff00" <= char <= "\uffef"
@@ -35,6 +40,8 @@ def _continues(last, line, gap_before) -> bool:
     size = max(height, new_height, 1)
     if abs(height - new_height) > 0.35 * size:
         return False  # a heading and its text
+    if right - left < MIN_WIDTH * height:
+        return False
     gap = new_top - bottom
     if not -0.5 * size < gap < 1.2 * size:
         return False

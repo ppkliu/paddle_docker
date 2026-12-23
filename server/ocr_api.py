@@ -26,7 +26,7 @@ from typing import List, Literal, Optional
 import numpy as np
 from documents import open_source
 from fastapi import HTTPException
-from layout import blocks_of, layout_options, markdown_of, ocr_result
+from layout import blocks_of, layout_options, markdown_of, ocr_result, read_ruled_tables
 from paddlex.inference.serving.basic_serving._app import primary_operation
 from paddlex.inference.serving.basic_serving._pipeline_apps._common import common
 from paddlex.inference.serving.basic_serving._pipeline_apps._common import ocr as ocr_common
@@ -228,6 +228,7 @@ class Task:
 def analyze(pipeline, image, options):
     """Layout and OCR of one page: (OCR item for drawing, OCR result, page fields)."""
     item = _checked(pipeline.predict(image, **layout_options(options)))
+    read_ruled_tables(item)
     result = ocr_result(item)
     mean, low = score(result["rec_texts"], result["rec_scores"])
     return item["overall_ocr_res"], result, {

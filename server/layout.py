@@ -1,9 +1,13 @@
 """Layout and table recognition: PaddleX's PP-StructureV3 with this service's OCR models."""
 
 import copy
+import logging
 import re
 
 from paddlex.inference.pipelines import load_pipeline_config
+from tables import ruled_table
+
+log = logging.getLogger("ocr-serve")
 
 # Pictures are cut out of the page by PP-StructureV3 but not returned by this service.
 _PICTURE = re.compile(r"!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>|<div[^>]*>\s*</div>")
@@ -51,6 +55,20 @@ def layout_config(ocr_config) -> dict:
 
 def layout_options(options: dict) -> dict:
     return {k: options[k] for k in _OCR_OPTIONS if k in options}
+
+
+def read_ruled_tables(item) -> None:
+    """Replace the predicted tables by those read from their ruling lines, where possible."""
+    ocr = item["overall_ocr_res"]
+    image = item["doc_preprocessor_res"]["output_img"]
+    for block in item["parsing_res_list"]:
+        if block.label == "table":
+            try:
+                table = ruled_table(image, block.bbox, ocr["rec_texts"], ocr["rec_boxes"])
+            except Exception:  # the prediction is still there
+                log.warning("reading a ruled table failed", exc_info=True)
+                continue
+            block.content = table or block.content
 
 
 def markdown_of(item) -> str:
