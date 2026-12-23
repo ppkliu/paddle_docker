@@ -1,4 +1,4 @@
-# PaddleOCR Docker (GPU)
+# PaddleOCR Docker (GPU / CPU)
 
 PaddleOCR 3.8 + PaddlePaddle 3.2 GPU 版，Ubuntu 24.04 + CUDA 12.6.3。
 以 PaddleX 的 OCR pipeline 提供 HTTP 服務，可直接處理 PDF（逐頁）與圖片。
@@ -6,6 +6,7 @@ PaddleOCR 3.8 + PaddlePaddle 3.2 GPU 版，Ubuntu 24.04 + CUDA 12.6.3。
 - 使用方式、API 參數、效能調校：[docs/usage/API_USAGE.md](docs/usage/API_USAGE.md)
 - 遠端部署、重建、離線搬運、回退：[docs/ops/REMOTE_DEPLOY.md](docs/ops/REMOTE_DEPLOY.md)
 - 資源用量實測：[docs/reports/RESOURCE_USAGE.md](docs/reports/RESOURCE_USAGE.md)
+- 優化手法、問題根因與後續工作：[docs/analysis/OPTIMIZATION_REPORT.md](docs/analysis/OPTIMIZATION_REPORT.md)
 - 記憶體調校、多文件併發設計：[docs/analysis/](docs/analysis/)
 - 全部文件索引：[docs/README.md](docs/README.md)
 
@@ -99,15 +100,43 @@ curl -fsS -X POST http://localhost:8866/ocr \
 |------|------|----------|
 | `config/OCR.yaml` | pipeline 預設：偵測縮放（最長邊 1600）、要載入哪些模型（預設不載入 UVDoc 展平） | `./run.sh restart` |
 | `.env` 的 `OCR_PIPELINE_CONFIG` | 改用其他 yaml；設 `OCR` 會回到 PaddleX 官方原始預設 | `./run.sh restart` |
+| `.env` 的 `OCR_DEVICE` | `auto`（預設）用 GPU，沒有 GPU 或 GPU 出錯時自動改用 CPU；`gpu` / `cpu` 強制指定 | `./run.sh restart` |
+| `.env` 的 `OCR_GPU_RETRY_SECONDS` | 因 GPU 出錯改用 CPU 後，幾秒後再試 GPU，預設 `60`；連續失敗時每次加倍，最長 30 分鐘 | `./run.sh restart` |
+| `.env` 的 `OCR_PRECISION` | `auto`（預設）GPU 用 FP16；`fp32` 用原始精度。CPU 一律 FP32 | `./run.sh restart` |
+| `.env` 的 `OCR_DEVICE_ARGMAX` | `1`（預設）辨識結果在 GPU 上取最大值，結果相同、較快；`0` 為 PaddleX 原始做法 | `./run.sh restart` |
 | `.env` 的 `OCR_RELEASE_MEMORY` | `1`（預設）每個請求後歸還 VRAM 與 RAM；`0` 關閉 | `./run.sh restart` |
 | `.env` 的 `OCR_IDLE_UNLOAD_SECONDS` | 閒置幾秒後卸載模型，預設 `600`，`0` 關閉。VRAM 降到約 0.1 GB，下一個請求多約 2 秒 | `./run.sh restart` |
 | `.env` 的 `OCR_MAX_PAGES` | 單一請求的 PDF 頁數上限，預設 `100`，超過回 `422`；`0` 不限。PaddleX 原本會默默只處理前 10 頁 | `./run.sh restart` |
 | `.env` 的 `PADDLE_PDX_PDF_RENDER_SCALE` | PDF 渲染倍率，預設 `2.0`；調低可省 RAM，但小字辨識率會下降 | `./run.sh restart` |
 
-相對官方預設，現行設定讓 10 頁 A4 快約 7 倍、VRAM 峰值降 63%，處理完後 VRAM 會回落到約 0.5 GB。
+相對官方預設，縮小偵測尺寸讓 10 頁 A4 快約 7 倍；FP16 與 GPU 取最大值再快約 1.6 倍。
+整張卡的 VRAM 峰值約 0.65 GB（官方預設約 3.9 GB），處理完後回落到約 0.4 GB。
 數據見 [docs/reports/RESOURCE_USAGE.md](docs/reports/RESOURCE_USAGE.md)，原理見 [docs/analysis/MEMORY_TUNING.md](docs/analysis/MEMORY_TUNING.md)。
 中文辨識的測試資料與評估方法見 [docs/usage/ZH_TESTING.md](docs/usage/ZH_TESTING.md)。
 要再加速、評估 CPU 模式或了解瓶頸，見 [docs/analysis/PERFORMANCE.md](docs/analysis/PERFORMANCE.md)。
+
+## GPU 與 CPU
+
+同一個 image 可以在有或沒有 GPU 的主機上執行，由 `OCR_DEVICE` 決定：
+
+| `OCR_DEVICE` | 有 GPU 的主機 | GPU 出錯時（例如 VRAM 不足） | 沒有 GPU 的主機 |
+|--------------|--------------|------------------------------|----------------|
+| `auto`（預設） | GPU | 自動改用 CPU，失敗的請求在 CPU 重跑；之後自動再試 GPU | CPU，log 會有警告 |
+| `gpu` | GPU | 該請求回 `500`，不降級 | 報錯並結束 |
+| `cpu` | CPU，不佔用 GPU | — | CPU |
+
+```bash
+./run.sh start                  # 自動判斷
+OCR_DEVICE=cpu ./run.sh start   # 這次指定 CPU（優先於 .env）
+curl -s http://localhost:8866/status   # 目前用哪個裝置、是否已降級、原因
+```
+
+- **降級後 `/health` 仍是正常的，只是慢約 10 倍**。請監控 `/status` 的 `fallbackActive`；寧可失敗也不要變慢時，設 `OCR_DEVICE=gpu`
+- 啟動時就判定 GPU 不能用（驅動問題）的話，修好後要 `./run.sh restart` 才會回到 GPU
+- 不透過 `run.sh`、直接用 compose 時，沒有 GPU 的主機要疊加 CPU 設定：
+  `docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d`（需要 Compose 2.24 以上）
+- 直接用 `docker run` 時，加 `--gpus all` 就會用 GPU，不加就用 CPU
+- CPU 比 GPU 慢數倍，建議改用 small 模型，見 [docs/analysis/PERFORMANCE.md](docs/analysis/PERFORMANCE.md) 1.3 節
 
 ## 模型快取
 

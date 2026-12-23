@@ -62,7 +62,7 @@ PaddleX 原本用 `max_num_input_imgs`（預設 10）限制頁數，但做法是
 | 第二次請求耗時 | 17.8 秒 | 20.6 秒 | 18.6 秒 |
 
 - 回收後下個請求要重新向驅動配置記憶體，但實測耗時差異落在量測誤差內。
-- 459 MiB 是模型權重與 CUDA context。閒置超過 `OCR_IDLE_UNLOAD_SECONDS` 後會卸載模型，降到 113 MiB，
+- 459 MiB 是模型權重與 CUDA context。閒置超過 `OCR_IDLE_UNLOAD_SECONDS` 後會卸載模型，降到約 115 MiB。FP16 啟用後常駐約 365 MiB，
   見 [PERFORMANCE.md](PERFORMANCE.md) 第 3 節。
 - `OCR_RELEASE_MEMORY=0` 可關閉回收，例如需要極低延遲、而且這張卡是服務獨占時。
 

@@ -97,6 +97,9 @@ git checkout <上一個可用的 commit> -- docker-compose.yml .env.example   # 
 - **健康檢查寬限 600 秒**：第一次啟動下載模型期間，`docker ps` 會顯示 `starting`，屬正常現象。
 - **build 時下載中斷**：Paddle wheel 約 1.9 GB，網路不穩時 pip 會自動續傳；若整個 build 失敗，
   重跑 `./build.sh`，已完成的 layer 會走快取。
+- **GPU 出錯時會自動改用 CPU**（`OCR_DEVICE=auto`，預設）：服務看起來正常但慢約 10 倍。
+  部署後用 `curl -s http://localhost:8866/status` 確認 `device` 是 `gpu:0`、`fallbackActive` 是 `false`，並納入監控。
+  寧可失敗也不要變慢時，在 `.env` 設 `OCR_DEVICE=gpu`。
 - **`.env` 裡舊的 `CUDNN_TAG`**：2026-12-23 起改用 `BASE_FLAVOR`（預設 `base`），舊變數會被忽略，不影響建置。
   build 時若出現「沒有帶 nvidia-cudnn」，表示這個 Paddle 版本要用 `BASE_FLAVOR=cudnn-runtime`。
 - **換模型或升級 Paddle 後出現 `cannot open shared object file`**：可能是被 `PRUNE_UNUSED_LIBS` 刪掉的函式庫

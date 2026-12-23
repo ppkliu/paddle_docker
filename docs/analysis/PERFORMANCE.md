@@ -13,7 +13,7 @@
 
 整條路徑是依序執行，所以每一段都在 critical path 上。以下是在正式 pipeline 內插入計時點的結果（密集、10 頁）：
 
-| 階段 | 現行 | 佔比 | 套用 1.1 的 A + B 後 |
+| 階段 | 原始做法 | 佔比 | 現行（A + B，見 1.1） |
 |------|------|------|------------------|
 | PDF 渲染（pdfium） | 0.9 s | 6% | 0.8 s |
 | **文字辨識**（含資料搬移） | **8.5 s** | **59%** | **4.9 s** |
@@ -28,45 +28,36 @@
 再用 numpy 找最大值。10 頁共搬 **3 GB**，真正需要的只有每個時間步的一個編號和一個分數。
 另一次細分計時中，搬移加上 CPU 找最大值佔總時間的 34%。
 
-### 1.1 有效的加速方法（都已實測，**尚未套用到服務**）
+### 1.1 有效的加速方法（A 與 B 已套用為服務預設）
 
-GPU、medium 模型，四種設定交錯各跑三輪取平均：
+GPU、medium 模型，四種設定交錯各跑三輪取平均（只計 pipeline，不含 HTTP 與渲染）：
 
-| 方法 | 密集 10 頁 | 加速 | 中文 CER | 備註 |
+| 方法 | 密集 10 頁 | 加速 | 中文 CER | 開關（`.env`） |
 |------|-----------|------|---------|------|
-| 現行 | 14.7 s | 1.0 | 0.07% | VRAM 配置峰值 1316 MiB |
-| A. 在 GPU 上取最大值 | 約 12.7 s | 約 1.15 倍 | 0.07% | 文字與分數**完全相同** |
-| B. FP16 半精度 | 11.6 s | 約 1.27 倍 | 0.07% | 分數有微小差異 |
-| **A + B** | **9.4 s** | **約 1.57 倍** | 0.07% | VRAM 配置峰值 **526 MiB** |
-| A + B + small 模型 | 4.0 s（單輪） | 約 3.6 倍 | 0.15%（1358 字多錯 1 字） | 先用真實文件驗證 |
+| PaddleX 原始做法 | 14.7 s | 1.0 | 0.07% | — |
+| A. 在 GPU 上取最大值 | 12.7 s | 約 1.15 倍 | 0.07% | `OCR_DEVICE_ARGMAX=1`（預設） |
+| B. FP16 半精度 | 11.6 s | 約 1.27 倍 | 0.07% | `OCR_PRECISION=auto`（預設） |
+| **A + B（現行預設）** | **9.4 s** | **約 1.57 倍** | 0.07% | 兩者都開 |
+| A + B + small 模型 | 4.0 s（單輪） | 約 3.6 倍 | 0.15%（1358 字多錯 1 字） | 改 `config/OCR.yaml`，先用真實文件驗證 |
 
-建議順序是 A → B → 視準確率需求決定要不要換 small。
+套用後從 HTTP API 實測（含渲染與傳輸）：10 頁從約 17 秒降到約 10 秒，整張卡的 VRAM 峰值從 1457 降到 **643 MiB**，
+處理完後從 459 降到 365 MiB。
 
-**A. 在 GPU 上取最大值**。改用 `predictor.run([tensor])`，輸出會留在 GPU，只把結果搬回來：
+結果是否改變（中文測試集加密集 10 頁，含 `returnWordBox`）：
 
-```python
-# rec = pipeline._pipeline.text_rec_model；載入模型後執行，重新載入時也要再做一次
-predictor = rec.runner.predictor
+- **A**：整份回應與原始做法完全相同，包括文字、分數、逐字座標
+- **B**：分數最多差 0.017。文字只有一處不同（一個半形括號變成正確的全形括號）
 
-def infer(x):
-    probs = predictor.run([paddle.to_tensor(a, place=paddle.CUDAPlace(0)) for a in x])[0]
-    return [paddle.argmax(probs, axis=-1).numpy(), paddle.max(probs, axis=-1).numpy()]
+切回原始做法：`.env` 設 `OCR_PRECISION=fp32`、`OCR_DEVICE_ARGMAX=0`，再 `./run.sh restart`。
 
-rec.runner.infer = infer
-```
+實作在 `server/serve.py`：
 
-`CTCLabelDecode.__call__` 要配合改成直接收這兩個陣列（`self.decode(pred[0], pred[1], is_remove_duplicate=True)`），
-不再自己呼叫 `argmax`。`returnWordBox` 需要保留原本的寬度比例換算。
-這段依賴 PaddleX 的內部結構，升級 PaddleX 後要重新驗證。
-
-**B. FP16**。在 `config/OCR.yaml` 的 `TextDetection` 與 `TextRecognition` 底下各加：
-
-```yaml
-    engine_config:
-      run_mode: paddle_fp16
-```
-
-Paddle 原生支援，不需要 TensorRT。只用於 GPU；CPU 上設這個值會連帶關掉 oneDNN 加速。
+- **A**（`_use_device_argmax`）：改用 `predictor.run([tensor])`，輸出留在 GPU，在 GPU 上做 `argmax` / `max`，
+  只把每個時間步的編號與分數搬回來，再交給 PaddleX 原本的解碼函式。這依賴 PaddleX 的內部結構：升級後若結構改變，
+  服務會記一筆警告並退回原始做法。升級後請比對新舊回應
+- **B**（`_set_fp16`）：替偵測與辨識模型設定 `run_mode: paddle_fp16`。Paddle 原生支援，不需要 TensorRT。
+  若 `config/OCR.yaml` 已指定 `engine_config.run_mode`，以 yaml 為準
+- 兩者都只在 GPU 上啟用。CPU 上改 `run_mode` 會連帶關掉 oneDNN 加速，A 也沒有明顯幫助
 
 ### 1.2 效果不大或不建議的調整
 
@@ -81,20 +72,23 @@ Paddle 原生支援，不需要 TensorRT。只用於 GPU；CPU 上設這個值�
 
 ### 1.3 沒有 GPU、改用 CPU 會慢多少
 
-oneDNN、10 執行緒，與同一台機器的筆電 GPU（現行設定）相比：
+oneDNN、10 執行緒，與同一台機器的筆電 GPU（FP32、尚未套用 A + B）相比：
+
 
 | 模型 | 資料 | GPU 每頁 | CPU 每頁 | CPU 慢幾倍 |
 |------|------|---------|---------|-----------|
-| medium（現行） | 密集 | 1.5 s | 9.4 s | **約 6.4 倍** |
-| medium（現行） | 中文 | 0.65 s | 4.3 s | **約 6.6 倍** |
+| medium（預設） | 密集 | 1.5 s | 9.4 s | **約 6.4 倍** |
+| medium（預設） | 中文 | 0.65 s | 4.3 s | **約 6.6 倍** |
 | small | 密集 | 1.2 s | 3.4 s | 約 2.8 倍 |
 | small | 中文 | 0.45 s | 1.4 s | 約 3.2 倍 |
 
-- 與套用 A + B 後的 GPU 相比，medium 的差距會拉大到約 10 倍。伺服器 GPU 通常更快，差距會更大（未實測）
+- 與現行 GPU 設定（A + B）相比，medium 的差距約 10 倍。伺服器 GPU 通常更快，差距會更大（未實測）
 - 準確率與 GPU 相同。RAM 峰值約 1.3 GiB（small）到 2.0 GiB（medium），量測時每次只送 2–7 頁
 - **只有 CPU 時建議用 small 模型**。方法 A 在 CPU 上沒有明顯幫助，因為沒有跨裝置搬移
-- **現在的 image 不能在沒有 GPU 的主機上執行**：GPU 版 Paddle 一載入就需要驅動的 `libcuda.so.1`，會直接報 `ImportError`。
-  要支援 CPU 需另外建一個 image，改裝 `paddlepaddle`（CPU 版）；測試用的版本只有 1.7 GB
+- **同一個 image 可以跑 GPU 或 CPU**，用 `OCR_DEVICE` 控制（`auto` / `gpu` / `cpu`），見 [README](../../README.md#gpu-與-cpu)。
+  GPU 版 Paddle 一載入就需要驅動的 `libcuda.so.1`；沒有 GPU 時，`select-gpu.sh` 改用 image 內 NVIDIA 官方的 stub
+  （約 70 KB 的空殼函式庫），所以不必另裝一份 CPU 版 Paddle
+- 只在 CPU 主機部署、又在意 image 大小時，可另建只裝 CPU 版 `paddlepaddle` 的 image，測試版約 1.7 GB（目前是 5.7 GB）
 
 ### 1.4 哪些部分可以用 Rust 改寫
 
@@ -112,9 +106,9 @@ oneDNN、10 執行緒，與同一台機器的筆電 GPU（現行設定）相比�
 
 - 可改寫的部分約 1.7 秒，佔 17%。就算變成 0 秒，整體最多快約 1.2 倍
 - 比較實際的情況是這部分快 3 倍，整體約快 1.13 倍
-- 對照：A + B 只要改幾十行 Python，就已經快 1.57 倍
+- 對照：A + B 只改了幾十行 Python，就快 1.57 倍
 
-所以**不建議為了單份文件的速度改寫成 Rust**。先做 A + B，之後仍嫌慢再依序考慮：
+所以**不建議為了單份文件的速度改寫成 Rust**。仍嫌慢時依序考慮：
 
 | 做法 | 需要 Rust 嗎 | 效果 |
 |------|-------------|------|
@@ -177,9 +171,9 @@ oneDNN、10 執行緒，與同一台機器的筆電 GPU（現行設定）相比�
 | 狀態 | RAM（程序實際佔用） | VRAM（整張卡） |
 |------|-------------------|------|
 | 剛啟動、還沒收到請求 | 0.5–0.6 GiB | 約 240 MiB |
-| 處理中（10 頁） | 峰值約 2 GiB | 峰值約 1.5 GB |
-| 處理完、模型還在 | 0.7–1.0 GiB | 約 430–460 MiB |
-| **閒置卸載後** | 0.7–1.0 GiB（不變） | **113 MiB** |
+| 處理中（10 頁） | 峰值約 2 GiB | 峰值約 640 MiB（FP32 時約 1.5 GB） |
+| 處理完、模型還在 | 0.7–1.0 GiB | 約 365 MiB（FP32 時約 460 MiB） |
+| **閒置卸載後** | 0.7–1.0 GiB（不變） | **約 115 MiB** |
 
 已實作的回收（`OCR_RELEASE_MEMORY=1`，預設開啟）：
 
@@ -193,12 +187,12 @@ oneDNN、10 執行緒，與同一台機器的筆電 GPU（現行設定）相比�
 
 超過設定的秒數沒有 OCR 請求，就卸載全部模型，下一個請求會先重新載入。設 `0` 關閉。
 
-- **效果**：VRAM 從 459 降到 113 MiB，剩下的是 CUDA context，要結束程序才能釋放
-- **代價**：下一個請求多約 2 秒（模型檔還在系統快取時）。主機 RAM 不足、正在用 swap 時，曾看到載入要 30 秒以上
+- **效果**：VRAM 降到約 115 MiB，剩下的是 CUDA context，要結束程序才能釋放
+- **代價**：下一個請求多約 2–3 秒（模型檔還在系統快取時）。主機 RAM 不足、正在用 swap 時，曾看到載入要 30 秒以上
 - **RAM 不會降**：剩下的是 Paddle、CUDA 函式庫與執行緒的記憶體，不是模型
 - `/health` 不會重置計時，也不會觸發載入，卸載期間仍回報 `Healthy`
 - 卸載與推論在同一條 worker 執行緒執行，不會互相衝突。卸載期間同時進來的請求會排隊，只載入一次
-- 共用 GPU 時要注意：卸載後空出來的 VRAM 可能被別的程式用掉，重新載入失敗的請求會回 `500`，下一個請求會再試一次
+- 共用 GPU 時要注意：卸載後空出來的 VRAM 可能被別的程式用掉，重新載入失敗時，`OCR_DEVICE=auto` 會改用 CPU，`gpu` 會回 `500`、下一個請求再試一次
 - `PADDLE_PDX_SERVING_SERIAL_PIPELINE_CALLS=False` 時不會卸載，因為沒有單一 worker 執行緒可以保證安全
 
 驗證：連續 5 次卸載與載入，RAM 與 VRAM 都沒有累積；卸載狀態下同時送 3 個請求都成功；重新載入後中文 CER 不變。
