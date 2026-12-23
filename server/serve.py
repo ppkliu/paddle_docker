@@ -12,10 +12,9 @@ pages and results alive while idle, and once each response has been sent a full 
 pass and malloc_trim return the freed memory to the OS.
 
 On a GPU, detection and recognition run in FP16 (OCR_PRECISION), and the per-character
-argmax of recognition runs on the GPU (OCR_DEVICE_ARGMAX). OCR_DEVICE selects gpu or cpu;
-select-gpu.sh resolves "auto" before this program starts.
-With auto, a GPU failure moves the service to the CPU and the failed request is run again
-there; GET /status shows the device in use.
+argmax of recognition runs on the GPU (OCR_DEVICE_ARGMAX). OCR_DEVICE is
+auto or cpu. With auto, a GPU failure moves the service to the CPU and the failed request is
+run again there; GET /status shows the device in use.
 
 After OCR_IDLE_UNLOAD_SECONDS without a request (default 600, 0 = never) the models are
 unloaded, and the next request loads them again before it is processed.
@@ -122,13 +121,12 @@ def _config_for(config, device: str, precision: str):
 def _resolve_device(requested: str) -> str:
     if requested == "cpu":
         return "cpu"
-    if requested in ("gpu", ""):
-        return "gpu:0"
-    if requested == "auto":  # only when select-gpu.sh was bypassed
+    if requested in ("auto", ""):
         import paddle
 
+        # select-gpu.sh has already picked and tested the GPU.
         return "gpu:0" if paddle.device.cuda.device_count() > 0 else "cpu"
-    raise SystemExit(f"OCR_DEVICE must be auto, gpu or cpu, not {requested!r}")
+    raise SystemExit(f"OCR_DEVICE must be auto or cpu, not {requested!r}")
 
 
 def _set_fp16(config) -> None:
@@ -450,7 +448,6 @@ def _apply_page_limit(config, max_pages: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--pipeline", default=os.environ.get("OCR_PIPELINE_CONFIG", "OCR"))
-    parser.add_argument("--device", help="gpu:N or cpu; default: from OCR_DEVICE")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8866)
     args = parser.parse_args()
@@ -458,19 +455,16 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[ocr-serve] %(message)s")
 
     config = load_pipeline_config(args.pipeline)
-    requested = os.environ.get("OCR_DEVICE", "").strip().lower()
-    device = args.device or _resolve_device(requested)
+    device = _resolve_device(os.environ.get("OCR_DEVICE", "").strip().lower())
     precision = os.environ.get("OCR_PRECISION", "").strip().lower() or "auto"
     if precision not in ("auto", "fp16", "fp32"):
         raise SystemExit(f"OCR_PRECISION must be auto, fp16 or fp32, not {precision!r}")
     precision = "fp16" if precision == "auto" else precision
     device_argmax = _env_flag("OCR_DEVICE_ARGMAX", True)
     release_memory = _env_flag("OCR_RELEASE_MEMORY", True)
-    # select-gpu.sh turns auto into gpu or cpu, and sets OCR_GPU_FALLBACK for auto.
-    fallback = not args.device and (requested == "auto" or _env_flag("OCR_GPU_FALLBACK", False))
-    if fallback and not _calls_are_serial():
+    fallback = _calls_are_serial()
+    if device != "cpu" and not fallback:
         log.warning("no serial worker thread: the CPU fallback is off")
-        fallback = False
 
     def factory(target: str):
         pipeline = create_pipeline(config=_config_for(config, target, precision), device=target)

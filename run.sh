@@ -9,7 +9,7 @@
 #   ./run.sh test [檔案]      # 發送 OCR 測試請求；不給檔案時在容器內產生一份測試 PDF
 #   ./run.sh ocr <檔案>       # OCR 指定的 PDF / 圖片，輸出完整 JSON（文字、分數、座標）
 # 環境變數:
-#   OCR_DEVICE=cpu|gpu        # 指定裝置（預設 auto：host 有 GPU 就用 GPU，否則用 CPU）
+#   OCR_DEVICE=cpu            # 強制用 CPU（預設 auto：有 GPU 就用 GPU，不能用時改用 CPU）
 #   OCR_VISUALIZE=1           # 回應附上視覺化圖片（預設不附，10 頁 PDF 可達約 28 MB）
 set -euo pipefail
 CALLER_PWD="$PWD"             # 相對路徑的檔案參數以呼叫時的目錄為準
@@ -44,7 +44,6 @@ compose_up() {
 }
 select_device() {
   case "$OCR_DEVICE" in
-    gpu) ;;
     cpu) use_cpu ;;
     auto)
       if ! nvidia-smi -L 2>/dev/null | grep -q '^GPU '; then
@@ -52,7 +51,7 @@ select_device() {
         use_cpu
       fi
       ;;
-    *) echo "ERROR: OCR_DEVICE 只能是 auto、gpu 或 cpu，目前是 '${OCR_DEVICE}'" >&2; exit 1 ;;
+    *) echo "ERROR: OCR_DEVICE 只能是 auto 或 cpu，目前是 '${OCR_DEVICE}'" >&2; exit 1 ;;
   esac
 }
 

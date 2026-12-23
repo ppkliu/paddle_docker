@@ -28,7 +28,7 @@ services:
       # 服務端 pipeline 預設（偵測尺寸、要載入哪些模型）；改完 ./run.sh restart
       - ./config:/app/config:ro
     environment:
-      # auto = 用 GPU，沒有 GPU 或 GPU 出錯時自動改用 CPU；gpu / cpu = 強制指定。
+      # auto = 用 GPU，沒有 GPU 或 GPU 出錯時自動改用 CPU；cpu = 強制用 CPU。
       # 上面的 deploy 會要求 GPU，沒有 GPU 的主機要疊加 docker-compose.cpu.yml（run.sh 會自動處理）
       - OCR_DEVICE=${OCR_DEVICE:-auto}
       # 因 GPU 出錯改用 CPU 後，幾秒後再試 GPU（連續失敗時每次加倍，最長 30 分鐘）

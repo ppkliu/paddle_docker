@@ -9,7 +9,6 @@
 #
 # 裝置（OCR_DEVICE）:
 #   auto（預設）→ 有 GPU 就用 GPU；沒有 GPU、GPU 測試失敗、或之後使用中出錯，都自動改用 CPU
-#   gpu          → 一定要用 GPU，有問題就報錯，不會退回 CPU
 #   cpu          → 一定用 CPU，不碰 GPU
 # 覆寫:
 #   PADDLE_GPU_INDEX=2  → 強制用指定卡，跳過自動挑選
@@ -38,7 +37,7 @@ EOF
 
 # 挑好卡之後從這裡啟動
 run_on_gpu() {
-  if [[ "${OCR_GPU_FALLBACK:-0}" == 1 ]] && ! gpu_works; then
+  if ! gpu_works; then
     if grep -qiE 'out of memory|ResourceExhausted' /tmp/gpu-probe.log; then
       # 只是 VRAM 暫時被佔滿：交給服務處理，它會先用 CPU，之後再試 GPU
       echo "[select-gpu] ⚠️  GPU 測試時 VRAM 不足，由服務決定是否先用 CPU"
@@ -61,25 +60,18 @@ case "${OCR_DEVICE:=auto}" in
     echo "[select-gpu] OCR_DEVICE=cpu，使用 CPU"
     run_on_cpu "$@"
     ;;
-  gpu)
-    if ! gpu_available; then
-      echo "[select-gpu] ERROR: OCR_DEVICE=gpu，但容器內偵測不到 GPU（檢查驅動、nvidia-container-toolkit、--gpus）" >&2
-      exit 1
-    fi
-    ;;
   auto)
     if ! gpu_available; then
-      echo "[select-gpu] ⚠️  偵測不到 GPU，改用 CPU（會慢數倍；要禁止退回請設 OCR_DEVICE=gpu）"
+      echo "[select-gpu] ⚠️  偵測不到 GPU，改用 CPU（會慢數倍）。檢查驅動、nvidia-container-toolkit、--gpus"
       run_on_cpu "$@"
     fi
-    export OCR_GPU_FALLBACK=1
     ;;
   *)
-    echo "[select-gpu] ERROR: OCR_DEVICE 只能是 auto、gpu 或 cpu，目前是 '${OCR_DEVICE}'" >&2
+    echo "[select-gpu] ERROR: OCR_DEVICE 只能是 auto 或 cpu，目前是 '${OCR_DEVICE}'" >&2
     exit 1
     ;;
 esac
-export OCR_DEVICE=gpu
+export OCR_DEVICE
 
 # 強制指定卡
 if [[ -n "${PADDLE_GPU_INDEX:-}" ]]; then
