@@ -73,7 +73,9 @@ post_file() {
   printf '{"fileType":%d,"visualize":%s,"file":"' "$ftype" "$visualize" > "$req"
   base64 -w0 "$file" >> "$req"
   printf '"}' >> "$req"
-  curl -fsS -X POST "${URL}/ocr" -H 'Content-Type: application/json' --data-binary "@${req}" || rc=$?
+  # 金鑰用設定檔傳給 curl，不會出現在程序列表
+  curl -fsS -X POST "${URL}/ocr" -H 'Content-Type: application/json' --data-binary "@${req}" \
+    -K <([[ -z "${OCR_API_KEY:-}" ]] || printf 'header = "Authorization: Bearer %s"\n' "$OCR_API_KEY") || rc=$?
   rm -f "$req"
   return "$rc"
 }

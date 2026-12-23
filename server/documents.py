@@ -5,6 +5,7 @@ when it is asked for, so RAM does not grow with the number of pages.
 """
 
 import ctypes
+import re
 import unicodedata
 
 import cv2
@@ -38,8 +39,25 @@ _VISIBLE_ANNOTATIONS = {
 _HAN_CHARSETS = ("big5hkscs", "gb2312", "shift_jis", "euc_kr")
 
 
-class PageLimitError(serving_utils.ImageTooLargeError):
-    """Too many pages in one request."""
+class PageError(serving_utils.ImageTooLargeError):
+    """Pages that were asked for but cannot be served; the message is for the client."""
+
+
+def select_pages(spec: str | None, total: int) -> list[int]:
+    """Page indices for a selection like "1-5,8,10-" (from 1); None = all pages."""
+    if spec is None or not spec.strip():
+        return list(range(total))
+    chosen = set()
+    for part in spec.split(","):
+        match = re.fullmatch(r"\s*(\d+)\s*(-?)\s*(\d*)\s*", part)
+        if not match or (match[3] and not match[2]):
+            raise PageError(f"Invalid pages: {part.strip()!r}; use a form like 1-5,8,10-")
+        first = int(match[1])
+        last = int(match[3]) if match[3] else total if match[2] else first
+        if not 1 <= first <= total or last < first:
+            raise PageError(f"Invalid pages: {part.strip()!r}; the file has {total} pages")
+        chosen.update(range(first - 1, min(last, total)))
+    return sorted(chosen)
 
 
 def _in_common_charset(char: str) -> bool:
@@ -180,18 +198,21 @@ def read_text_layer(page, width: int, height: int):
 class PdfSource:
     """Every pdfium call is made under PaddleX's lock: pdfium is not thread-safe."""
 
-    def __init__(self, data: bytes, max_pages: int):
+    def __init__(self, data: bytes, max_pages: int, pages: str | None = None):
         with pdfium_lock:
             self._doc = pdfium.PdfDocument(data)
             try:
-                if 0 < max_pages < len(self._doc):
-                    raise PageLimitError(
-                        f"PDF has {len(self._doc)} pages; at most {max_pages} per request "
-                        "(OCR_MAX_PAGES). Split the file and send the parts."
+                self.total_pages = len(self._doc)
+                self._pages = select_pages(pages, self.total_pages)
+                if 0 < max_pages < len(self._pages):
+                    raise PageError(
+                        f"PDF has {self.total_pages} pages, {len(self._pages)} requested; at most "
+                        f"{max_pages} per request (OCR_MAX_PAGES). Ask for a part, e.g. "
+                        f'"pages": "1-{max_pages}".'
                     )
                 self._doc.init_forms()
                 # Also finds broken and oversized pages before any inference is done.
-                self._sizes = [self._size(i) for i in range(len(self._doc))]
+                self._sizes = [self._size(i) for i in self._pages]
             except BaseException:
                 self._doc.close()
                 raise
@@ -210,14 +231,19 @@ class PdfSource:
         return estimate_pdf_render_pixels(size, scale)[:2]
 
     def __len__(self) -> int:
+        """The pages to process; the other methods take an index into these."""
         return len(self._sizes)
+
+    def page_number(self, index: int) -> int:
+        """The number of the page in the file, from 1."""
+        return self._pages[index] + 1
 
     def size(self, index: int) -> tuple[int, int]:
         return self._sizes[index]
 
     def text(self, index: int):
         with pdfium_lock:
-            page = self._doc[index]
+            page = self._doc[self._pages[index]]
             try:
                 return read_text_layer(page, *self._sizes[index])
             finally:
@@ -225,11 +251,11 @@ class PdfSource:
 
     def image(self, index: int, zoom: float = 1.0):
         with pdfium_lock:
-            page = self._doc[index]
+            page = self._doc[self._pages[index]]
             try:
                 return render_pdf_page_to_numpy(
                     page,
-                    page_index=index + 1,
+                    page_index=self.page_number(index),
                     requested_scale=PDF_RENDER_SCALE * zoom,
                     min_scale=PDF_MIN_RENDER_SCALE,
                     max_pixels=serving_utils.MAX_IMAGE_PIXELS,
@@ -245,11 +271,20 @@ class PdfSource:
 class ImageSource:
     """An image file, or the frames of a TIFF."""
 
-    def __init__(self, data: bytes):
-        self._images, self.info = serving_utils.file_to_images(data, "IMAGE")
+    def __init__(self, data: bytes, pages: str | None = None):
+        images, self.info = serving_utils.file_to_images(data, "IMAGE")
+        self.total_pages = len(images)
+        self._pages = select_pages(pages, self.total_pages)
+        self._images = [images[i] for i in self._pages]
+        if len(self._images) < self.total_pages:
+            chosen = [self.info.pages[i] for i in self._pages]
+            self.info = self.info.model_copy(update={"numPages": len(chosen), "pages": chosen})
 
     def __len__(self) -> int:
         return len(self._images)
+
+    def page_number(self, index: int) -> int:
+        return self._pages[index] + 1
 
     def size(self, index: int) -> tuple[int, int]:
         height, width = self._images[index].shape[:2]
@@ -268,5 +303,5 @@ class ImageSource:
         self._images = []
 
 
-def open_source(data: bytes, file_type: str, max_pages: int):
-    return PdfSource(data, max_pages) if file_type == "PDF" else ImageSource(data)
+def open_source(data: bytes, file_type: str, max_pages: int, pages: str | None = None):
+    return PdfSource(data, max_pages, pages) if file_type == "PDF" else ImageSource(data, pages)

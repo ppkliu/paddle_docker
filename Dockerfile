@@ -54,6 +54,12 @@ RUN pip install --upgrade pip setuptools wheel && \
                "${SP}"/paddle/libs/libflashattn*.so "${SP}/paddle/libs/libflashmaskv2.so" ; \
     fi
 
+# 1 = 安裝版面與表格辨識需要的套件（約 240 MB）。要用時再設 OCR_LAYOUT=1，模型在第一次使用時下載
+ARG INSTALL_LAYOUT=1
+RUN if [ "${INSTALL_LAYOUT}" = "1" ]; then \
+        pip install "paddlex[ocr]==$(python3 -c 'from importlib.metadata import version; print(version("paddlex"))')" ; \
+    fi
+
 # 沒有 GPU 的主機也能用同一個 image：取出 NVIDIA 官方的 libcuda stub（約 70 KB）。
 # 只有 select-gpu.sh 判定用 CPU 時才會加進 LD_LIBRARY_PATH。
 RUN CUDA_MM="$(echo "${CUDA_VERSION%.*}" | tr . -)" && cd /tmp && apt-get update && \
@@ -88,7 +94,11 @@ ENV OCR_DEVICE=auto \
     OCR_MAX_PAGES=100 \
     OCR_TEXT_LAYER=1 \
     OCR_RETRY_LOW_RATIO=0.02 \
-    OCR_CACHE_MB=64
+    OCR_CACHE_MB=64 \
+    OCR_PAGES_IN_PROGRESS=2 \
+    OCR_LAYOUT=0 \
+    OCR_MAX_FILE_MB=100 \
+    OCR_MAX_REQUESTS=8
 
 # OCR serving port
 EXPOSE 8866

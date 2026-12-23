@@ -6,6 +6,7 @@ services:
         CUDA_VERSION: ${CUDA_VERSION:-12.6.3}
         BASE_FLAVOR: ${BASE_FLAVOR:-base}
         PRUNE_UNUSED_LIBS: ${PRUNE_UNUSED_LIBS:-1}
+        INSTALL_LAYOUT: ${INSTALL_LAYOUT:-1}
         UBUNTU_VERSION: ${UBUNTU_VERSION:-24.04}
         PADDLE_VERSION: ${PADDLE_VERSION:-3.2.2}
         PADDLEOCR_VERSION: ${PADDLEOCR_VERSION:-3.8.0}
@@ -66,8 +67,21 @@ services:
       - OCR_RETRY_LOW_RATIO=${OCR_RETRY_LOW_RATIO:-0.02}
       # 結果快取的記憶體上限（MB，0 = 關閉）
       - OCR_CACHE_MB=${OCR_CACHE_MB:-64}
+      # 同時處理幾頁，讓 CPU 準備與 GPU 推論重疊
+      - OCR_PAGES_IN_PROGRESS=${OCR_PAGES_IN_PROGRESS:-2}
+      # 1 = 允許版面與表格辨識（請求帶 layout: true）
+      - OCR_LAYOUT=${OCR_LAYOUT:-0}
+      # 存取控制：金鑰（留空 = 不驗證）、檔案大小上限 MB、同時接受的請求數（0 = 不限）
+      - OCR_API_KEY=${OCR_API_KEY:-}
+      - OCR_MAX_FILE_MB=${OCR_MAX_FILE_MB:-100}
+      - OCR_MAX_REQUESTS=${OCR_MAX_REQUESTS:-8}
+      # GPU 失效與恢復時通知的 webhook（留空 = 不通知）
+      - OCR_ALERT_WEBHOOK=${OCR_ALERT_WEBHOOK:-}
       # PDF 渲染倍率（PaddleX 預設 2.0）；調低可降 RAM / VRAM，但小字辨識率會下降
       - PADDLE_PDX_PDF_RENDER_SCALE=${PADDLE_PDX_PDF_RENDER_SCALE:-2.0}
+    # Paddle 遇到致命的 CUDA 錯誤會中止程序，但 PID 1 收不到自己的中止訊號：服務會卡住，
+    # /health 卻還正常。有 init 時程序會真的結束，由 restart 重新啟動
+    init: true
     restart: unless-stopped
     logging:
       driver: json-file

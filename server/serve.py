@@ -30,14 +30,22 @@ import argparse
 import asyncio
 import contextlib
 import copy
+import functools
 import gc
 import logging
 import os
 import queue
 import re
+import subprocess
+import threading
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import ocr_api
+from alerts import Alerts
+from guard import Guard
+from layout import layout_config, require_packages
 from paddlex import create_pipeline
 from paddlex.inference.pipelines import load_pipeline_config
 from paddlex.inference.serving.basic_serving import create_pipeline_app, run_server
@@ -52,8 +60,8 @@ def _env_flag(name: str, default: bool) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _find_predictors():
-    """Collect the Paddle Inference predictors the pipeline created."""
+def _find_runners():
+    """All model runners that exist now, of every pipeline."""
     try:
         from paddlex.inference.models.runners.paddle_static.runner import (
             PaddleStaticRunner,
@@ -62,7 +70,7 @@ def _find_predictors():
         log.warning("PaddleStaticRunner not found; only the CUDA cache will be emptied")
         return []
     return [
-        obj.predictor
+        obj
         for obj in gc.get_objects()
         if isinstance(obj, PaddleStaticRunner) and getattr(obj, "predictor", None)
     ]
@@ -132,6 +140,27 @@ def _resolve_device(requested: str) -> str:
     raise SystemExit(f"OCR_DEVICE must be auto or cpu, not {requested!r}")
 
 
+LAYOUT_VRAM_MB = 1600  # what loading the layout models takes, with some margin
+
+
+def _require_free_vram(needed_mb: int) -> None:
+    """Raise MemoryError if the GPU has less free memory than this.
+
+    When memory runs out while a model is being loaded, Paddle can abort the whole process
+    instead of raising an error, so for a large set of models it is better to look first.
+    """
+    gpu = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0] or "0"
+    command = ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits", "-i", gpu]
+    try:
+        output = subprocess.run(command, capture_output=True, text=True, timeout=10, check=True)
+        free = int(output.stdout.split()[0])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        log.warning("cannot read the free GPU memory; loading the models anyway")
+        return
+    if free < needed_mb:
+        raise MemoryError(f"GPU out of memory: {free} MB free, {needed_mb} MB needed")
+
+
 def _set_fp16(config) -> None:
     """Run detection and recognition in FP16; a run_mode set in the yaml wins."""
     for name in ("TextDetection", "TextRecognition"):
@@ -140,9 +169,11 @@ def _set_fp16(config) -> None:
             engine_config = dict(module.get("engine_config") or {})
             engine_config.setdefault("run_mode", "paddle_fp16")
             module["engine_config"] = engine_config
+    if "GeneralOCR" in config.get("SubPipelines", {}):  # the OCR inside layout recognition
+        _set_fp16(config["SubPipelines"]["GeneralOCR"])
 
 
-def _use_device_argmax(pipeline) -> bool:
+def _use_device_argmax(ocr_pipeline) -> bool:
     """Take the recognition argmax on the GPU instead of on the CPU.
 
     The recognition model returns a probability for each of ~18,700 characters at every
@@ -153,7 +184,7 @@ def _use_device_argmax(pipeline) -> bool:
     import paddle
 
     try:
-        rec = pipeline._pipeline.text_rec_model
+        rec = ocr_pipeline.text_rec_model
         runner, decode = rec.runner, rec.post_op.decode
         predictor, place = runner.predictor, paddle.CUDAPlace(runner._config["device_id"] or 0)
     except (AttributeError, KeyError):
@@ -204,38 +235,53 @@ def _summary(error: BaseException) -> str:
     return f"{type(error).__name__}: {best}"[:300]
 
 
+class _GpuFailed(Exception):
+    """A page could not be done because of the GPU. Carries only text: no traceback, no tensors."""
+
+
 class _ManagedPipeline:
     """Pipeline that manages its memory, its lifetime and the device it runs on.
 
-    - One request is one session(); memory is released when it ends.
+    - One request is one run(); memory is released when it ends.
+    - A few pages are in progress at once, each in its own thread, so that one page can be
+      rendered, resized, cropped or decoded while the GPU works on another. The models
+      themselves are only ever called in the thread of run(): Paddle needs that.
     - The models can be unloaded while idle; the next page that needs OCR loads them again.
-    - With fallback on, a GPU failure moves the service to the CPU: the page that failed is
+    - With fallback on, a GPU failure moves the service to the CPU: the pages that failed are
       run again there and the request goes on, so the client still gets its result. A later
       request tries the GPU again after retry_seconds, and the wait doubles (up to 30 min)
       each time it fails again.
 
-    Sessions and unload must run in the same thread (PaddleX's serial worker): that is what
+    run and unload must be called in the same thread (PaddleX's serial worker): that is what
     keeps a swap from hitting a running inference, and why there is no lock here.
     """
 
     MAX_RETRY_SECONDS = 1800
 
-    def __init__(self, factory, device, release_memory, fallback=False, retry_seconds=60):
+    def __init__(
+        self, factory, device, release_memory, fallback=False, retry_seconds=60,
+        pages_in_progress=2, on_change=None, lazy=False,
+    ):  # fmt: skip
         self._factory = factory  # device -> pipeline
         self._preferred = device
         self._release_memory = release_memory
         self._fallback = fallback and device != "cpu"
         self._base_retry = self._retry_seconds = max(1, retry_seconds)
         self._retry_at = 0.0
+        self._pages_in_progress = max(1, pages_in_progress)
+        self._on_change = on_change or (lambda event, reason: None)
         self._pipeline = None
         self._release = None
-        self._ready = False  # whether the current session has models
+        self._ready = False  # whether the current run has models
+        self._calls = queue.SimpleQueue()  # work for the thread of run()
+        self._thread = None
         self.device = device
         # Set by select-gpu.sh when the GPU failed its startup test; only a restart retries it.
         self.last_gpu_error = os.environ.get("OCR_GPU_PROBE_ERROR") or None
         self._failed_at_startup = device == "cpu" and self.last_gpu_error is not None
         self.fallback_count = int(self._failed_at_startup)
-        self._ensure_loaded()  # at startup, so a bad config or a missing model fails right away
+        if not lazy:
+            self._ensure_loaded()  # so a bad config or a missing model fails at startup
 
     @property
     def loaded(self) -> bool:
@@ -252,9 +298,13 @@ class _ManagedPipeline:
 
     def _load(self, device: str) -> None:
         start = time.perf_counter()
+        # There may be another pipeline, whose models are not ours to release.
+        others = {id(runner) for runner in _find_runners()}
         pipeline = self._factory(device)
-        # Only this pipeline's predictors exist now: the previous ones went with unload().
-        self._release = _make_releaser(_find_predictors())
+        runners = [runner for runner in _find_runners() if id(runner) not in others]
+        for runner in runners:
+            runner.infer = functools.partial(self._in_run_thread, runner.infer)
+        self._release = _make_releaser([runner.predictor for runner in runners])
         self._pipeline = pipeline
         self.device = device
         log.info("models loaded on %s in %.1f s", device, time.perf_counter() - start)
@@ -294,37 +344,100 @@ class _ManagedPipeline:
             reason,
         )
         self._retry_seconds = min(self._retry_seconds * 2, self.MAX_RETRY_SECONDS)
+        self._on_change("gpu_failed", reason)
         self.unload()
         self._load("cpu")
 
-    @contextlib.contextmanager
-    def session(self):
-        """One request. The device is chosen at its first page and only a failure changes it."""
-        self._ready = False
-        failures = self.fallback_count
-        try:
-            yield self
-            if self._ready and self.fallback_count == failures and self.device == self._preferred:
-                self._retry_seconds = self._base_retry
-        finally:
-            if self._ready and self._release_memory:
-                self._release()
-
-    def predict(self, image, **options):
-        """The result for one page image. Only inside a session."""
+    def _get_ready(self) -> None:
         if not self._ready:
             self._ensure_loaded()
             self._ready = True
-        reason = None
+
+    def _in_run_thread(self, func, *args):
+        """Call func in the thread of run() and wait for it."""
+        if threading.get_ident() == self._thread:
+            return func(*args)
+        future = Future()
+        self._calls.put((func, args, future))
+        return future.result()
+
+    def run(self, job, count: int) -> list:
+        """[job(0), job(1), ...] for one request; jobs run in other threads and may call predict.
+
+        The device is chosen at the first predict and only a failure changes it.
+        """
+        self._thread = threading.get_ident()
+        self._ready = False
+        was_on_cpu, failures = self.device != self._preferred, self.fallback_count
+        try:
+            results = self._run_all(job, count)
+            if self._ready and self.fallback_count == failures and self.device == self._preferred:
+                self._retry_seconds = self._base_retry
+                if was_on_cpu:
+                    self._on_change("gpu_recovered", None)
+            return results
+        finally:
+            if self._ready and self._release_memory and self._release:
+                self._release()
+
+    def _run_all(self, job, count):
+        results, waiting, active = {}, deque(range(count)), 0
+        error = gpu_error = None
+
+        def page(index):
+            try:
+                outcome = (index, job(index), None)
+            except BaseException as e:
+                outcome = (index, None, e)
+            self._calls.put(outcome)
+
+        with ThreadPoolExecutor(self._pages_in_progress, "page") as pool:
+            while True:
+                # On the CPU the models already use every core.
+                limit = 1 if self.device == "cpu" else self._pages_in_progress
+                while waiting and active < limit and not error and not gpu_error:
+                    pool.submit(page, waiting.popleft())
+                    active += 1
+                if not active:
+                    # Nothing uses the models now, so they can be replaced.
+                    if error:
+                        raise error
+                    if not gpu_error:
+                        return [results[i] for i in range(count)]
+                    self._fall_back(gpu_error)
+                    gpu_error = None
+                    continue
+                message = self._calls.get()
+                if callable(message[0]):
+                    self._answer(*message)
+                    continue
+                active -= 1
+                index, result, failure = message
+                if failure is None:
+                    results[index] = result
+                elif isinstance(failure, _GpuFailed):
+                    gpu_error = str(failure)
+                    waiting.appendleft(index)
+                else:
+                    error = error or failure
+
+    @staticmethod
+    def _answer(func, args, future) -> None:
+        try:
+            future.set_result(func(*args))
+        except BaseException as e:
+            future.set_exception(e)
+
+    def predict(self, image, **options):
+        """The result for one page image. Only inside a job of run()."""
+        self._in_run_thread(self._get_ready)
         try:
             return self._predict_one(image, options)
         except Exception as e:
             if not self._fallback or self.device == "cpu" or not _is_gpu_error(e):
                 raise
             reason = _summary(e)
-        # Outside the except block: there, the traceback would keep the failed models alive.
-        self._fall_back(reason)
-        return self._predict_one(image, options)
+        raise _GpuFailed(reason)
 
     def try_predict(self, image, **options):
         """Like predict, but None if the GPU cannot do it: for work worth skipping, not moving."""
@@ -335,7 +448,7 @@ class _ManagedPipeline:
                 raise
             log.warning("optional work skipped: %s", _summary(e))
         if self._release:
-            self._release()
+            self._in_run_thread(self._release)
         return None
 
     def _predict_one(self, image, options):
@@ -349,7 +462,7 @@ def _calls_are_serial() -> bool:
     return hasattr(_app.PipelineWrapper, "_worker") and _app.SERVING_SERIAL_PIPELINE_CALLS
 
 
-def _patch_worker(pipeline: _ManagedPipeline, idle_seconds: int) -> None:
+def _patch_worker(pipelines: list[_ManagedPipeline], idle_seconds: int) -> None:
     """Replace the loop of PaddleX's serial worker thread. Two changes:
 
     1. It does not hold the last request's data while idle.
@@ -367,11 +480,13 @@ def _patch_worker(pipeline: _ManagedPipeline, idle_seconds: int) -> None:
         assert self._queue is not None
         while not self._closed:
             try:
-                timeout = idle_seconds if idle_seconds > 0 and pipeline.loaded else None
+                loaded = any(pipeline.loaded for pipeline in pipelines)
+                timeout = idle_seconds if idle_seconds > 0 and loaded else None
                 item = self._queue.get(timeout=timeout)
             except queue.Empty:
                 try:
-                    pipeline.unload()
+                    for pipeline in pipelines:
+                        pipeline.unload()
                     log.info("idle for %d s: models unloaded", idle_seconds)
                 except Exception:  # the worker thread must survive, or every request hangs
                     log.exception("unloading the models failed")
@@ -460,10 +575,19 @@ def main() -> None:
     if device != "cpu" and not fallback:
         log.warning("no serial worker thread: the CPU fallback is off")
 
-    def factory(target: str):
+    def ocr_factory(target: str):
         pipeline = create_pipeline(config=_config_for(config, target, precision), device=target)
         if device_argmax and target.startswith("gpu"):
-            _use_device_argmax(pipeline)
+            _use_device_argmax(pipeline._pipeline)
+        return pipeline
+
+    def layout_factory(target: str):
+        if target.startswith("gpu"):
+            _require_free_vram(LAYOUT_VRAM_MB)
+        layout = _config_for(layout_config(config), target, precision)
+        pipeline = create_pipeline(config=layout, device=target)
+        if device_argmax and target.startswith("gpu"):
+            _use_device_argmax(pipeline._pipeline.general_ocr_pipeline)
         return pipeline
 
     log.info("pipeline config: %s, device: %s", args.pipeline, device)
@@ -474,9 +598,30 @@ def main() -> None:
             "gpu" if device_argmax else "cpu",
             "fall back to the CPU" if fallback else "return an error",
         )
-    pipeline = _ManagedPipeline(
-        factory, device, release_memory, fallback, _env_int("OCR_GPU_RETRY_SECONDS", 60)
-    )
+    alerts = Alerts(os.environ.get("OCR_ALERT_WEBHOOK", "").strip())
+
+    def on_change(event: str, reason: str | None) -> None:
+        text = (
+            f"OCR service: GPU failed, now on the CPU (much slower). {reason}"
+            if event == "gpu_failed"
+            else "OCR service: back on the GPU."
+        )
+        alerts.send(event, text, reason=reason)
+
+    def managed(factory, **kwargs):
+        return _ManagedPipeline(
+            factory, device, release_memory, fallback, _env_int("OCR_GPU_RETRY_SECONDS", 60),
+            on_change=on_change, **kwargs,
+        )  # fmt: skip
+
+    pipeline = managed(ocr_factory, pages_in_progress=_env_int("OCR_PAGES_IN_PROGRESS", 2))
+    if device == "cpu" and pipeline.status()["fallbackActive"]:
+        on_change("gpu_failed", pipeline.last_gpu_error)  # the startup test failed
+    # Its table recognition keeps state between steps, so one page at a time. Loaded when used.
+    layout = None
+    if _env_flag("OCR_LAYOUT", False):
+        require_packages()
+        layout = managed(layout_factory, pages_in_progress=1, lazy=True)
     log.info("memory release after each request: %s", "on" if release_memory else "off")
 
     settings = ocr_api.Settings(
@@ -484,18 +629,26 @@ def main() -> None:
         text_layer=_env_flag("OCR_TEXT_LAYER", True),
         retry_ratio=_env_float("OCR_RETRY_LOW_RATIO", 0.02),
         cache_mb=_env_int("OCR_CACHE_MB", 64),
+        max_file_mb=_env_int("OCR_MAX_FILE_MB", 100),
     )
-    log.info("%s", settings)
+    log.info("%s, layout: %s", settings, "on" if layout else "off")
 
-    _patch_worker(pipeline, _env_int("OCR_IDLE_UNLOAD_SECONDS", 600))
+    _patch_worker([p for p in (pipeline, layout) if p], _env_int("OCR_IDLE_UNLOAD_SECONDS", 600))
     app = create_pipeline_app(pipeline, config)
-    cache = ocr_api.install(app, pipeline, settings)
-    app.get("/status", operation_id="getStatus")(
-        lambda: {**pipeline.status(), "cache": cache.status()}
-    )
+    cache = ocr_api.install(app, pipeline, settings, layout)
+    api_key = os.environ.get("OCR_API_KEY", "").strip()
+    if not api_key:
+        log.warning("OCR_API_KEY is not set: anyone who can reach the port can use the service")
+    guard = Guard(app, api_key, settings.max_file_mb, _env_int("OCR_MAX_REQUESTS", 8))
+
+    def status():
+        extra = {"layout": layout.status()} if layout else {}
+        return {**pipeline.status(), "requests": guard.status(), "cache": cache.status(), **extra}
+
+    app.get("/status", operation_id="getStatus")(status)
     if release_memory:
         app.add_middleware(_TrimAfterResponse, trim=_post_response_trim())
-    run_server(app, host=args.host, port=args.port)
+    run_server(guard, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

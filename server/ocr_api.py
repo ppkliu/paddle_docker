@@ -2,14 +2,18 @@
 
 Compared with PaddleX's own handler:
 
-- The next page is rendered while the current one is being recognized, and a page's image is
-  dropped as soon as the page is done.
+- Pages are prepared and post-processed while the GPU works on another page, and a page's
+  image is dropped as soon as the page is done.
+- Selected pages can be processed instead of the whole file (pages).
 - A PDF page with a trustworthy text layer is read directly (useTextLayer).
 - A page with too much low-confidence text is run again at a higher resolution, and is marked
   needsReview if that does not help (retryLowConfidence).
+- Lines can be joined into paragraphs (mergeLines), or the page can go through layout and
+  table recognition and come back as markdown (layout).
 - The same file with the same options is answered from memory (useCache).
 """
 
+import base64
 import dataclasses
 import hashlib
 import json
@@ -17,12 +21,12 @@ import logging
 import threading
 import zlib
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from typing import List, Literal, Optional
 
 import numpy as np
 from documents import open_source
 from fastapi import HTTPException
+from layout import blocks_of, layout_options, markdown_of, ocr_result
 from paddlex.inference.serving.basic_serving._app import primary_operation
 from paddlex.inference.serving.basic_serving._pipeline_apps._common import common
 from paddlex.inference.serving.basic_serving._pipeline_apps._common import ocr as ocr_common
@@ -34,6 +38,7 @@ from paddlex.inference.serving.schemas.ocr import (
     InferResult,
     OCRResult,
 )
+from paragraphs import merge_lines
 
 log = logging.getLogger("ocr-serve")
 
@@ -48,18 +53,26 @@ class Request(InferRequest):
     useTextLayer: Optional[bool] = None
     retryLowConfidence: Optional[bool] = None
     useCache: Optional[bool] = None
+    pages: Optional[str] = None  # e.g. "1-5,8"; None = all
+    mergeLines: bool = False
+    layout: bool = False
 
 
 class Page(OCRResult):
+    page: int  # in the file, from 1
     textSource: Literal["ocr", "textLayer"]
     confidence: Optional[float] = None
     lowConfidenceRatio: Optional[float] = None
     retried: bool = False
     needsReview: bool = False
+    paragraphs: Optional[List[str]] = None
+    markdown: Optional[str] = None
+    blocks: Optional[List[dict]] = None
 
 
 class Result(InferResult):
     ocrResults: List[Page]
+    totalPages: int  # in the file; dataInfo covers the pages that were processed
     cached: bool = False
 
 
@@ -69,6 +82,7 @@ class Settings:
     text_layer: bool = True
     retry_ratio: float = 0.02  # share of low-confidence text that triggers a retry; 0 = off
     cache_mb: int = 64  # 0 = off
+    max_file_mb: int = 100  # 0 = no limit
 
 
 class ResultCache:
@@ -200,39 +214,86 @@ def recognize(pipeline, source, index, image, options, retry_ratio):
     return item, zoom, fields
 
 
-def process(pipeline, source, options, use_text, retry_ratio, draw=None) -> list[dict]:
-    """All pages, in order. Runs in the inference thread; one page is prepared ahead."""
+@dataclasses.dataclass
+class Task:
+    """What to do with every page of a request."""
 
-    def prepare(index):
-        if use_text:
-            lines, reason = source.text(index)
-            if lines is not None:
-                return lines, None
-            log.debug("page %d: OCR (%s)", index + 1, reason)
-        return None, source.image(index)
+    options: dict
+    use_text: bool = False
+    retry_ratio: float = 0
+    merge_lines: bool = False
+    layout: bool = False
 
-    pages = []
-    with pipeline.session(), ThreadPoolExecutor(1, "render") as ahead:
-        following = ahead.submit(prepare, 0)
-        for index in range(len(source)):
-            try:
-                lines, image = following.result()
-            except Exception as e:
-                log.warning("cannot read page %d: %s", index + 1, e)
-                raise HTTPException(422, f"Page {index + 1} cannot be read") from e
-            following = ahead.submit(prepare, index + 1) if index + 1 < len(source) else None
-            if lines is not None:
-                pages.append({"prunedResult": text_layer_result(lines), "textSource": "textLayer"})
-                continue
-            item, zoom, fields = recognize(pipeline, source, index, image, options, retry_ratio)
-            pruned = common.prune_result(item.json["res"])
+
+def analyze(pipeline, image, options):
+    """Layout and OCR of one page: (OCR item for drawing, OCR result, page fields)."""
+    item = _checked(pipeline.predict(image, **layout_options(options)))
+    result = ocr_result(item)
+    mean, low = score(result["rec_texts"], result["rec_scores"])
+    return item["overall_ocr_res"], result, {
+        "textSource": "ocr",
+        "confidence": mean,
+        "lowConfidenceRatio": low,
+        "needsReview": low is not None and low >= Settings.retry_ratio,
+        "markdown": markdown_of(item),
+        "blocks": blocks_of(item),
+    }
+
+
+def process_page(pipeline, source, index: int, task: Task, draw=None) -> dict:
+    image = None
+    try:
+        lines, reason = source.text(index) if task.use_text else (None, None)
+        if lines is None:
+            image = source.image(index)
+    except Exception as e:
+        number = source.page_number(index)
+        log.warning("cannot read page %d: %s", number, e)
+        raise HTTPException(422, f"Page {number} cannot be read") from e
+    if lines is not None:
+        result, images = text_layer_result(lines), {}
+        fields = {"textSource": "textLayer"}
+    else:
+        if reason:
+            log.debug("page %d: OCR (%s)", source.page_number(index), reason)
+        if task.layout:
+            item, result, fields = analyze(pipeline, image, task.options)
+        else:
+            item, zoom, fields = recognize(
+                pipeline, source, index, image, task.options, task.retry_ratio
+            )
+            result = item.json["res"]
             if zoom != 1.0:
-                pruned.update({k: _unzoom(pruned[k], zoom) for k in _POSITIONS if k in pruned})
-            images = draw(index, image, item) if draw else {}
-            pages.append({"prunedResult": pruned, **images, **fields})
-            # Otherwise the page stays in RAM while the next one is waited for.
-            lines = image = item = None
-    return pages
+                result.update({k: _unzoom(result[k], zoom) for k in _POSITIONS if k in result})
+        result = common.prune_result(result)
+        images = draw(index, image, item) if draw else {}
+    page = {"page": source.page_number(index), "prunedResult": result, **images, **fields}
+    if task.merge_lines:
+        page["paragraphs"] = merge_lines(result["rec_texts"], result["rec_boxes"])
+    return page
+
+
+def process(pipeline, source, task: Task, draw=None) -> list[dict]:
+    """All pages, in order. Called in the inference thread."""
+    return pipeline.run(lambda i: process_page(pipeline, source, i, task, draw), len(source))
+
+
+async def read_file(file: str, session, max_bytes: int) -> bytes:
+    """The decoded file, or the file behind a URL, up to max_bytes (0 = no limit)."""
+    if serving_utils.is_url(file):
+        data = bytearray()
+        async with session.get(file) as response:
+            response.raise_for_status()
+            async for chunk in response.content.iter_chunked(1 << 20):
+                data += chunk
+                if 0 < max_bytes < len(data):
+                    break
+        data = bytes(data)
+    else:
+        data = await serving_utils.call_async(base64.b64decode, file)
+    if 0 < max_bytes < len(data):
+        raise HTTPException(413, f"File is larger than {max_bytes >> 20} MB (OCR_MAX_FILE_MB)")
+    return data
 
 
 def _pipeline_options(request: Request) -> dict:
@@ -277,7 +338,7 @@ def _drawer(ctx, log_id):
     return draw
 
 
-def install(app, pipeline, settings: Settings) -> ResultCache:
+def install(app, pipeline, settings: Settings, layout_pipeline=None) -> ResultCache:
     """Replace PaddleX's /ocr route in its app."""
     ctx = app.state.context
     cache = ResultCache(settings.cache_mb << 20)
@@ -289,39 +350,42 @@ def install(app, pipeline, settings: Settings) -> ResultCache:
     def choose(value, default):
         return default if value is None else value
 
+    def task_for(request: Request, visualize: bool) -> Task:
+        retry = choose(request.retryLowConfidence, settings.retry_ratio > 0) and not request.layout
+        # The text layer has no word boxes, no drawing and no layout.
+        plain = not visualize and not request.returnWordBox and not request.layout
+        return Task(
+            options=_pipeline_options(request),
+            use_text=choose(request.useTextLayer, settings.text_layer) and plain,
+            retry_ratio=(settings.retry_ratio or Settings.retry_ratio) if retry else 0,
+            merge_lines=request.mergeLines,
+            layout=request.layout,
+        )
+
     @primary_operation(app, INFER_ENDPOINT, "infer")
     async def _infer(request: Request) -> AIStudioResultResponse[Result]:
+        if request.layout and layout_pipeline is None:
+            raise HTTPException(422, "Layout recognition is off on this server (OCR_LAYOUT)")
         log_id = request.logId or serving_utils.generate_log_id()
         visualize = choose(request.visualize, ctx.config.visualize)
-        options = _pipeline_options(request)
-        # The text layer has no word boxes and no drawing.
-        use_text = (
-            choose(request.useTextLayer, settings.text_layer)
-            and not visualize
-            and not request.returnWordBox
-        )
-        retry_ratio = (
-            (settings.retry_ratio or Settings.retry_ratio)
-            if choose(request.retryLowConfidence, settings.retry_ratio > 0)
-            else 0
-        )
-        use_cache = cache.enabled and choose(request.useCache, True) and not visualize
-
+        task = task_for(request, visualize)
         file_type = ocr_common.get_file_type(request)
         try:
-            data = await serving_utils.get_raw_bytes_async(request.file, ctx.aiohttp_session)
+            data = await read_file(request.file, ctx.aiohttp_session, settings.max_file_mb << 20)
+        except HTTPException:
+            raise
         except Exception as e:
-            log.warning("cannot read the input file: %s", e)
+            log.warning("cannot read the input file: %s", type(e).__name__)
             raise HTTPException(status_code=422, detail="Invalid input file") from e
 
         key = None
-        if use_cache:
-            identity = {**options, "type": file_type, "text": use_text, "retry": retry_ratio}
+        if cache.enabled and choose(request.useCache, True) and not visualize:
+            identity = {**dataclasses.asdict(task), "type": file_type, "pages": request.pages}
             key = await serving_utils.call_async(cache.key, data, identity)
 
         def open_file():
             try:
-                return open_source(data, file_type, settings.max_pages)
+                return open_source(data, file_type, settings.max_pages, request.pages)
             except serving_utils.ImageTooLargeError as e:
                 raise HTTPException(status_code=422, detail=str(e)) from e
             except Exception as e:
@@ -335,8 +399,12 @@ def install(app, pipeline, settings: Settings) -> ResultCache:
                 if found:
                     return found, True
                 draw = _drawer(ctx, log_id) if visualize else None
-                pages = process(pipeline, source, options, use_text, retry_ratio, draw)
-                value = {"ocrResults": pages, "dataInfo": source.info.model_dump()}
+                pages = process(layout_pipeline if task.layout else pipeline, source, task, draw)
+                value = {
+                    "ocrResults": pages,
+                    "dataInfo": source.info.model_dump(),
+                    "totalPages": source.total_pages,
+                }
                 if key:
                     cache.put(key, value)
                 return value, False
