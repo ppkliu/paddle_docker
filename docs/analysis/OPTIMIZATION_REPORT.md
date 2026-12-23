@@ -50,7 +50,7 @@ image 內放了 NVIDIA 官方的 stub（約 70 KB 的空殼函式庫），只在
 | 建立容器（`run.sh`） | 沒有 `nvidia-smi`、沒裝 nvidia-container-toolkit | 疊加 `docker-compose.cpu.yml` 後啟動 | 否，修好後 `./run.sh restart` |
 | 容器啟動（`select-gpu.sh`） | 看不到 GPU；驅動與 CUDA 不合 | 在獨立程序裡實際跑一次矩陣乘法與卷積，失敗就用 CPU | 否，修好後 `./run.sh restart` |
 | 載入模型（`serve.py`） | VRAM 不足、CUDA 錯誤 | 改在 CPU 載入 | **是** |
-| 處理請求（`serve.py`） | VRAM 不足、CUDA / cuDNN 錯誤 | **同一個請求在 CPU 重跑**，client 仍拿到完整結果 | **是** |
+| 處理請求（`serve.py`） | VRAM 不足、CUDA / cuDNN 錯誤 | **從出錯那頁改用 CPU 接著做**，client 仍拿到完整結果 | **是** |
 
 設計重點：
 
@@ -107,7 +107,7 @@ curl -s http://localhost:8866/status
 | 10 頁要 154 秒、VRAM 近 4 GB | 偵測預設 `min / 64`，等於大圖完全不縮小 | 改為 `max / 1600` |
 | 辨識佔了近六成時間 | 每個時間步輸出 18,710 個字的機率，10 頁共 3 GB 全搬回 CPU，只為了找最大值 | 在 GPU 上取最大值 |
 | 請求結束後 RAM 停在 2.0 GiB | PaddleX 的 worker 迴圈用局部變數握著上一個請求的影像，直到下一個請求才放掉 | 換掉迴圈，交出結果後立刻清掉 |
-| 頁數越多，RAM 峰值越高 | PDF 先整份渲染進 RAM 才開始辨識，100 頁達 3.82 GiB | 目前靠頁數上限控制；根本解法見第 6 節 |
+| 頁數越多，RAM 峰值越高 | PDF 先整份渲染進 RAM 才開始辨識，100 頁達 3.82 GiB | 已改成逐頁渲染，40 頁峰值 2592 → 1561 MiB |
 | image 10.5 GB | base image 與 pip 各裝一份 CUDA 函式庫，另有用不到的函式庫 | 換 base、刪除未用函式庫 |
 | 一個大檔擋住所有人 | 單一 worker 依序處理（PaddleX 刻意如此，用來避開 Paddle 的 bug） | 尚未解決，需要佇列 |
 
@@ -129,15 +129,14 @@ curl -s http://localhost:8866/status
 | 優先 | 工作 | 原因 | 完成標準 |
 |------|------|------|---------|
 | 1 | 在正式 GPU 主機部署並重測 | 所有數據都來自筆電 GPU | 依 [QUALITY_PERF_TESTING.md](../usage/QUALITY_PERF_TESTING.md) 測試，更新 [RESOURCE_USAGE.md](../reports/RESOURCE_USAGE.md) |
-| 1 | 用真實中文文件評估 | 現有測試集是程式產生的，比真實掃描件乾淨 | `data/zh-real/` 有數十頁含標準答案的文件，訂出可接受的 CER |
+| 1 | 用自己的業務文件評估 | 公開測試集（46 頁）不能代表實際業務 | `data/zh-real/` 有數十頁含標準答案的文件，訂出可接受的 CER |
 | 1 | 決定存取控制 | API 沒有驗證與 TLS，連得到 port 的人都能用 | 反向代理加上驗證，或只綁定內網 |
 | 2 | 監控 `/status` | 降級後服務仍正常，只是慢，不看就不會發現 | `fallbackActive` 為 true 時告警 |
-| 2 | 有文字層的 PDF 頁直接取文字；支援指定頁碼範圍 | 電子檔不必 OCR；RAM 峰值不隨頁數增加 | 結果與整份處理相同，100 頁 RAM 峰值接近 10 頁 |
+| 2 | 支援指定頁碼範圍 | 大檔可以分批，不會一直擋住別人 | 分批結果與整份處理相同 |
 | 2 | 佇列與 Gateway（呼叫端自己有佇列時不需要） | 大檔擋住小檔、頁數推高 RAM、沒有背壓 | [CONCURRENCY_DESIGN.md](CONCURRENCY_DESIGN.md) 第 8 節 |
 | 2 | 在真的沒有 GPU 的主機上測試 | 目前只在有 GPU 的機器上模擬 | `auto` 能啟動並完成辨識 |
 | 3 | 決定要不要用 small 模型 | 約再快 2.3 倍，但準確率需要真實文件佐證 | 真實文件的 CER 差異可接受 |
-| 3 | 渲染與推論重疊 | 最多省約 2.4 秒 / 10 頁（推估），整份 PDF 不必同時在 RAM | 結果不變、峰值下降 |
 | 3 | CI | 目前靠手動執行 lint 與測試 | 每次 push 自動跑 ruff、shellcheck、單元測試 |
 
-**升級 PaddleX 或 Paddle 時**：`server/serve.py` 依賴 PaddleX 內部結構（worker 迴圈、辨識後處理）與 Paddle 的錯誤訊息格式。
+**升級 PaddleX 或 Paddle 時**：`server/` 依賴 PaddleX 內部結構（worker 迴圈、辨識後處理、`/ocr` 路由與回應格式）與 Paddle 的錯誤訊息格式。
 升級後要看啟動 log 有沒有 `WARNING`，並重跑單元測試與 `eval_ocr.py`。

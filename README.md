@@ -9,6 +9,7 @@ PaddleOCR 3.8 + PaddlePaddle 3.2 GPU 版，Ubuntu 24.04 + CUDA 12.6.3。
 - 資源用量實測：[docs/reports/RESOURCE_USAGE.md](docs/reports/RESOURCE_USAGE.md)
 - 優化手法、問題根因與後續工作：[docs/analysis/OPTIMIZATION_REPORT.md](docs/analysis/OPTIMIZATION_REPORT.md)
 - 記憶體調校、多文件併發設計：[docs/analysis/](docs/analysis/)
+- 待辦清單：[docs/TODOLIST.md](docs/TODOLIST.md)
 - 全部文件索引：[docs/README.md](docs/README.md)
 
 > 容器內的 CUDA 版本不可超過 host driver 支援的上限（`nvidia-smi` 右上角的 `CUDA Version`）。
@@ -67,7 +68,7 @@ cp .env.example .env
 
 ## API
 
-服務由 `server/serve.py` 提供（PaddleX serving，加上每個請求後的記憶體回收）。完整說明見 [docs/usage/API_USAGE.md](docs/usage/API_USAGE.md)。
+服務由 `server/` 提供：PaddleX serving，加上逐頁處理、文字層直讀、低分重跑、結果快取與記憶體回收。完整說明見 [docs/usage/API_USAGE.md](docs/usage/API_USAGE.md)。
 
 | 端點 | 方法 | 說明 |
 |------|------|------|
@@ -108,10 +109,13 @@ curl -fsS -X POST http://localhost:8866/ocr \
 | `.env` 的 `OCR_RELEASE_MEMORY` | `1`（預設）每個請求後歸還 VRAM 與 RAM；`0` 關閉 | `./run.sh restart` |
 | `.env` 的 `OCR_IDLE_UNLOAD_SECONDS` | 閒置幾秒後卸載模型，預設 `600`，`0` 關閉。VRAM 降到約 0.1 GB，下一個請求多約 2 秒 | `./run.sh restart` |
 | `.env` 的 `OCR_MAX_PAGES` | 單一請求的 PDF 頁數上限，預設 `100`，超過回 `422`；`0` 不限。PaddleX 原本會默默只處理前 10 頁 | `./run.sh restart` |
+| `.env` 的 `OCR_TEXT_LAYER` | `1`（預設）PDF 頁有可信的文字層時直接取文字，不做 OCR；`0` 一律 OCR | `./run.sh restart` |
+| `.env` 的 `OCR_RETRY_LOW_RATIO` | 低分文字佔一頁字數的比例達到這個值就用更高解析度重跑，預設 `0.02`，`0` 關閉 | `./run.sh restart` |
+| `.env` 的 `OCR_CACHE_MB` | 結果快取的記憶體上限，預設 `64`，`0` 關閉 | `./run.sh restart` |
 | `.env` 的 `PADDLE_PDX_PDF_RENDER_SCALE` | PDF 渲染倍率，預設 `2.0`；調低可省 RAM，但小字辨識率會下降 | `./run.sh restart` |
 
 相對官方預設，縮小偵測尺寸讓 10 頁 A4 快約 7 倍；FP16 與 GPU 取最大值再快約 1.6 倍。
-整張卡的 VRAM 峰值約 0.65 GB（官方預設約 3.9 GB），處理完後回落到約 0.4 GB。
+整張卡的 VRAM 峰值約 0.65 GB，有頁面重跑時約 1.3 GB（官方預設約 3.9 GB），處理完後回落到約 0.4 GB。
 數據見 [docs/reports/RESOURCE_USAGE.md](docs/reports/RESOURCE_USAGE.md)，原理見 [docs/analysis/MEMORY_TUNING.md](docs/analysis/MEMORY_TUNING.md)。
 中文辨識的測試資料與評估方法見 [docs/usage/ZH_TESTING.md](docs/usage/ZH_TESTING.md)。
 要再加速、評估 CPU 模式或了解瓶頸，見 [docs/analysis/PERFORMANCE.md](docs/analysis/PERFORMANCE.md)。
@@ -122,7 +126,7 @@ curl -fsS -X POST http://localhost:8866/ocr \
 
 | `OCR_DEVICE` | 有 GPU 的主機 | GPU 出錯時（例如 VRAM 不足） | 沒有 GPU 的主機 |
 |--------------|--------------|------------------------------|----------------|
-| `auto`（預設） | GPU | 自動改用 CPU，失敗的請求在 CPU 重跑；之後自動再試 GPU | CPU，log 會有警告 |
+| `auto`（預設） | GPU | 自動改用 CPU，從出錯那頁接著做；之後自動再試 GPU | CPU，log 會有警告 |
 | `cpu` | CPU，不佔用 GPU | — | CPU |
 
 ```bash

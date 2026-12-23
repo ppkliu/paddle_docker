@@ -1,6 +1,6 @@
 # 使用方式：PDF / 圖片 OCR API
 
-服務由 `server/serve.py` 提供：它就是 `paddlex --serve`，外加每個請求後的記憶體回收。
+服務由 `server/` 提供：沿用 PaddleX serving 的請求與回應格式，`/ocr` 改成逐頁處理（`ocr_api.py`），並在請求後回收記憶體。
 pipeline 預設值在 `config/OCR.yaml`。預設 port `8866`（`.env` 的 `PADDLEOCR_PORT`）。
 
 ## 1. 用 run.sh（最簡單）
@@ -38,6 +38,9 @@ OCR_VISUALIZE=1 ./run.sh ocr x.pdf   # 連同視覺化圖片一起輸出（回�
 | `textDetLimitSideLen` | int | 搭配上一欄的邊長限制。服務預設 `1600` |
 | `textRecScoreThresh` | float | 低於此信心分數的行不回傳 |
 | `returnWordBox` | bool | 回傳字級座標 |
+| `useTextLayer` | bool | PDF 頁有可信的文字層時直接取文字，不做 OCR。服務預設開；`visualize` 或 `returnWordBox` 為 `true` 時不適用 |
+| `retryLowConfidence` | bool | 低分文字太多的頁，用更高解析度重跑。服務預設開 |
+| `useCache` | bool | 相同檔案、相同參數直接回傳上次的結果。服務預設開；`visualize: true` 時不快取 |
 
 ### 回應
 
@@ -54,17 +57,45 @@ OCR_VISUALIZE=1 ./run.sh ocr x.pdf   # 連同視覺化圖片一起輸出（回�
           "rec_boxes":  [[x1, y1, x2, y2], "…"],
           "rec_polys":  "四點多邊形座標"
         },
+        "textSource": "ocr",
+        "confidence": 0.982, "lowConfidenceRatio": 0.01,
+        "retried": false, "needsReview": false,
         "ocrImage": "base64（visualize=true 時才有）",
         "docPreprocessingImage": "…", "inputImage": "…"
       }
-    ]
+    ],
+    "cached": false
   }
 }
 ```
 
 - `ocrResults` 每頁一筆，順序與 PDF 頁序相同
 - 文字在 `prunedResult.rec_texts`，與 `rec_scores`、`rec_boxes` 一一對應
-- 座標以 PDF **渲染後**的像素為準（預設放大 2 倍），不是 PDF point
+- 座標以 PDF **渲染後**的像素為準（預設放大 2 倍），不是 PDF point。重跑過的頁也已換算回同一座標
+
+每頁另外有這些欄位：
+
+| 欄位 | 說明 |
+|------|------|
+| `textSource` | `ocr`，或 `textLayer`（直接讀 PDF 的文字，`rec_scores` 固定為 1.0，沒有下面的分數） |
+| `confidence` | 依字數加權的平均分數。**區分好壞頁的能力很弱**，不要單獨拿來當門檻 |
+| `lowConfidenceRatio` | 分數低於 0.8 的行佔這頁字數的比例 |
+| `retried` | 是否用更高解析度重跑過。結果較好才採用 |
+| `needsReview` | 重跑後低分文字仍偏多，建議人工看。`false` **不保證正確**：完全漏掉的字和很有把握的錯字，分數看不出來 |
+
+### 哪些頁會直接取文字
+
+要全部符合，否則照常 OCR：至少 20 個字；沒有隱藏文字（掃描檔附的舊 OCR 結果）；圖片面積不超過頁面 5%；
+沒有表單欄位、手寫註記或印章註解；不是滿版的向量圖；文字沒有亂碼跡象（未對應的字元、罕見漢字過多、編碼錯置、符號過多）。
+
+兩個已知限制，介意的話帶 `"useTextLayer": false`：
+
+- **小圖片（例如 logo）和轉成外框的字不會被讀到**
+- 字型對應錯誤、但產生的仍是常見文字時，查不出來
+
+### 快取
+
+結果壓縮後放在記憶體，上限 `OCR_CACHE_MB`，滿了先丟最久沒用的，重啟後清空，不寫入硬碟。命中狀況看 `/status` 的 `cache`。
 
 ### curl
 
@@ -117,8 +148,8 @@ for i, page in enumerate(resp["result"]["ocrResults"], 1):
 - 很小的字（註腳）漏偵測：調高 `limit_side_len`（2000–2560），或單一請求帶 `textDetLimitSideLen`
 - 想回到官方原始行為：`.env` 設 `OCR_PIPELINE_CONFIG=OCR`
 - 只要文字時一律帶 `"visualize": false`：每頁會少 3 張 base64 圖片（10 頁約 28 MB）
-- 單一請求最多 `OCR_MAX_PAGES` 頁（預設 100）。服務會先把所有頁渲染進 RAM，頁數越多峰值越高，
-  而且每頁更慢；建議 client 把大 PDF 切成每份 5–10 頁送出，數據見 [../analysis/CONCURRENCY_DESIGN.md](../analysis/CONCURRENCY_DESIGN.md) 1.3 節
+- 單一請求最多 `OCR_MAX_PAGES` 頁（預設 100）。RAM 不再隨頁數明顯增加，
+  但服務一次只處理一個請求，大檔會擋住後面的人；仍建議 client 把大 PDF 切成每份 5–10 頁送出
 
 ## 4. 常見錯誤
 
@@ -131,4 +162,5 @@ for i, page in enumerate(resp["result"]["ocrResults"], 1):
 | `422`，訊息是 `PDF has N pages; at most M per request` | 超過 `OCR_MAX_PAGES`，把 PDF 切小再送，或調高上限 |
 | 閒置一段時間後，第一個請求比較慢 | 模型閒置 `OCR_IDLE_UNLOAD_SECONDS` 秒（預設 600）後會卸載，要重新載入，約多 2 秒。設 `0` 可關閉 |
 | 突然慢數倍 | GPU 出錯，已自動改用 CPU。`curl -s http://localhost:8866/status` 的 `lastGpuError` 有原因；GPU 恢復後會自動切回 |
+| `422`，訊息是 `Page N cannot be read` | 那一頁損壞，無法渲染 |
 | 結果是空陣列 | `fileType` 填錯（PDF 填成 1），或頁面是空白 / 純圖 |

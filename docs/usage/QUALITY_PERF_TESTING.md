@@ -18,7 +18,16 @@
 python3 tests/zh/eval_ocr.py          # 4 份 7 頁，目前整體 CER 0.07%
 ```
 
-### 2.2 真實文件
+### 2.2 公開的真實文件
+
+```bash
+python3 tests/zh/fetch_public.py
+python3 tests/zh/eval_ocr.py data/zh-public --max-cer 9     # 看召回率與精確率
+```
+
+來源、授權與目前分數見 [ZH_TESTING.md](ZH_TESTING.md) 第 5 節。`eval_ocr.py` 預設關閉文字層與快取，測的是 OCR 本身。
+
+### 2.3 自己的業務文件
 
 放在 `data/zh-real/`（不進版控）。取得標準答案有兩種方式：
 
@@ -41,7 +50,7 @@ python3 tests/zh/eval_ocr.py data/zh-real --max-cer 0.03 --show-diff
 | 多欄、表格 | 召回率（順序不同會讓 CER 失真） | ≥ 97% |
 | 手機翻拍、傳真、印章、手寫 | 召回率 | 先量測，再決定要不要支援 |
 
-### 2.3 CER 看不出來的項目，人工抽查
+### 2.4 CER 看不出來的項目，人工抽查
 
 - **關鍵欄位**：金額、日期、編號一個字錯就是錯。每類抽 20 個欄位，記錄完全正確的比例
 - **頁數**：`eval_ocr.py` 會檢查頁數是否相符
@@ -67,13 +76,15 @@ python3 tests/perf/bench.py data/load10.pdf -c 1 2 4 -n 12 --json before.json
 
 - **併發加倍時，頁/秒不會增加，延遲會加倍**。服務一次只處理一個請求，這是正常結果
 - 每組只有 4–10 個請求，P95 只能參考。正式量測建議 `-n 30` 以上
+- 上表是改成逐頁處理之前的數字，之後的比較見 [PERFORMANCE.md](../analysis/PERFORMANCE.md) 1.6 節
+- `bench.py` 不使用快取。要單獨測 OCR 速度時加 `--options '{"useTextLayer": false}'`
 - 同一設定重跑約有 ±15% 的差異，低於這個幅度不要當成改善
 
 ### 其他情境
 
 | 測試 | 做法 | 通過標準 |
 |------|------|---------|
-| 大檔 | `bench.py` 送接近 100 頁的 PDF，`-n 2` | 成功，RAM 峰值在主機可用範圍內（筆電約 3.8 GiB） |
+| 大檔 | `bench.py` 送接近 100 頁的 PDF，`-n 2` | 成功，RAM 峰值接近 10 頁時的數字 |
 | 長時間 | `-c 2 -n 200` | 前後的 RAM、VRAM 峰值沒有持續上升 |
 | CPU 模式 | `OCR_DEVICE=cpu ./run.sh restart` 後跑一次 | 知道降級時會慢多少，並據此設定 client 的逾時 |
 | GPU 降級 | `docker run --rm -e OCR_DEVICE=cpu -v "$PWD:/repo:ro" paddleocr:latest python3 -B -m unittest discover -s /repo/tests/server` | 全部通過 |

@@ -1,5 +1,7 @@
 # 資源用量與效能實測
 
+> **2026-12-23 更新**：服務已改成逐頁渲染，RAM 峰值不再隨頁數增加，本文「每頁 22 MiB」的數字是改動前的。現況見 [PERFORMANCE.md](../analysis/PERFORMANCE.md) 1.6 節。
+
 > 量測日期：2026-12-22
 > 測試機：4 GB VRAM 的筆電級 GPU（WSL2，Docker Desktop 分配約 7.8 GB RAM）
 > 版本：PaddleOCR 3.8.0 / PaddlePaddle 3.2.2（cu126）/ CUDA 12.6.3，預設 OCR pipeline（PP-OCRv6 medium）

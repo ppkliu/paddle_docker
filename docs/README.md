@@ -4,6 +4,7 @@
 
 | 分類 | 文件 | 內容 |
 |------|------|------|
+| 根目錄 | [TODOLIST.md](TODOLIST.md) | 待辦清單與目前進度 |
 | `usage/` 使用方式 | [API_USAGE.md](usage/API_USAGE.md) | `run.sh` 指令、`/ocr` 請求與回應格式、curl / Python 範例、效能參數、常見錯誤 |
 | | [ZH_TESTING.md](usage/ZH_TESTING.md) | 中文測試資料放哪裡、現有測試集、評估指令與目前結果 |
 | | [QUALITY_PERF_TESTING.md](usage/QUALITY_PERF_TESTING.md) | 轉檔品質與效能怎麼測、門檻、結果怎麼判讀 |

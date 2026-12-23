@@ -1,5 +1,7 @@
 # 記憶體分析：降低峰值與改善回收
 
+> **2026-12-23 更新**：服務已改成逐頁渲染，RAM 峰值不再隨頁數增加，本文「每頁 22 MiB」的數字是改動前的。現況見 [PERFORMANCE.md](PERFORMANCE.md) 1.6 節。
+
 > 日期：2026-12-22。數據來自 4 GB VRAM 筆電級 GPU 的 A/B 實測，完整數字見
 > [../reports/RESOURCE_USAGE.md](../reports/RESOURCE_USAGE.md) 第 5 節。
 
