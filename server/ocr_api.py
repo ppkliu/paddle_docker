@@ -5,7 +5,8 @@ Compared with PaddleX's own handler:
 - Pages are prepared and post-processed while the GPU works on another page, and a page's
   image is dropped as soon as the page is done.
 - Selected pages can be processed instead of the whole file (pages).
-- A PDF page with a trustworthy text layer is read directly (useTextLayer).
+- A PDF page with a trustworthy text layer is read directly (useTextLayer); with layout, only
+  the layout and the tables are recognized and the text still comes from the PDF.
 - A page with too much low-confidence text is run again at a higher resolution, and is marked
   needsReview if that does not help (retryLowConfidence).
 - Lines can be joined into paragraphs (mergeLines), or the page can go through layout and
@@ -26,7 +27,14 @@ from typing import List, Literal, Optional
 import numpy as np
 from documents import open_source
 from fastapi import HTTPException
-from layout import blocks_of, layout_options, markdown_of, ocr_result, read_ruled_tables
+from layout import (
+    blocks_of,
+    is_sideways,
+    layout_options,
+    markdown_of,
+    ocr_result,
+    read_ruled_tables,
+)
 from paddlex.inference.serving.basic_serving._app import primary_operation
 from paddlex.inference.serving.basic_serving._pipeline_apps._common import common
 from paddlex.inference.serving.basic_serving._pipeline_apps._common import ocr as ocr_common
@@ -166,14 +174,14 @@ def _unzoom(value, zoom: float):
 
 def text_layer_result(lines) -> dict:
     """The fields of an OCR result, for text read from the PDF."""
-    boxes = [list(box) for _, box in lines]
+    boxes = [list(line[1]) for line in lines]
     polys = [[[x0, y0], [x1, y0], [x1, y1], [x0, y1]] for x0, y0, x1, y1 in boxes]
     return {
         "model_settings": {"use_doc_preprocessor": False, "use_textline_orientation": False},
         "dt_polys": polys,
         "text_type": "general",
         "return_word_box": False,
-        "rec_texts": [text for text, _ in lines],
+        "rec_texts": [line[0] for line in lines],
         "rec_scores": [1.0] * len(lines),
         "rec_polys": polys,
         "rec_boxes": boxes,
@@ -225,40 +233,47 @@ class Task:
     layout: bool = False
 
 
-def analyze(pipeline, image, options):
-    """Layout and OCR of one page: (OCR item for drawing, OCR result, page fields)."""
-    item = _checked(pipeline.predict(image, **layout_options(options)))
-    read_ruled_tables(item)
+def analyze(pipeline, image, options, lines=None):
+    """Layout of one page: (OCR item for drawing, OCR result, page fields).
+
+    The text is recognized, or taken from `lines` when the PDF has it.
+    """
+    item = _checked(pipeline.predict(image, text_lines=lines, **layout_options(options)))
+    read_ruled_tables(item, tight=lines is not None)
     result = ocr_result(item)
-    mean, low = score(result["rec_texts"], result["rec_scores"])
-    return item["overall_ocr_res"], result, {
-        "textSource": "ocr",
-        "confidence": mean,
-        "lowConfidenceRatio": low,
-        "needsReview": low is not None and low >= Settings.retry_ratio,
-        "markdown": markdown_of(item),
-        "blocks": blocks_of(item),
-    }
+    fields = {"textSource": "textLayer"}
+    if lines is None:
+        mean, low = score(result["rec_texts"], result["rec_scores"])
+        fields = {
+            "textSource": "ocr",
+            "confidence": mean,
+            "lowConfidenceRatio": low,
+            "needsReview": low is not None and low >= Settings.retry_ratio,
+        }
+    fields.update(markdown=markdown_of(item), blocks=blocks_of(item))
+    return item["overall_ocr_res"], result, fields
 
 
 def process_page(pipeline, source, index: int, task: Task, draw=None) -> dict:
     image = None
     try:
         lines, reason = source.text(index) if task.use_text else (None, None)
-        if lines is None:
+        if lines and task.layout and is_sideways(lines):
+            lines, reason = None, "sideways text"
+        if lines is None or task.layout:
             image = source.image(index)
     except Exception as e:
         number = source.page_number(index)
         log.warning("cannot read page %d: %s", number, e)
         raise HTTPException(422, f"Page {number} cannot be read") from e
-    if lines is not None:
+    if lines is not None and not task.layout:
         result, images = text_layer_result(lines), {}
         fields = {"textSource": "textLayer"}
     else:
         if reason:
             log.debug("page %d: OCR (%s)", source.page_number(index), reason)
         if task.layout:
-            item, result, fields = analyze(pipeline, image, task.options)
+            item, result, fields = analyze(pipeline, image, task.options, lines)
         else:
             item, zoom, fields = recognize(
                 pipeline, source, index, image, task.options, task.retry_ratio
@@ -353,8 +368,8 @@ def install(app, pipeline, settings: Settings, layout_pipeline=None) -> ResultCa
 
     def task_for(request: Request, visualize: bool) -> Task:
         retry = choose(request.retryLowConfidence, settings.retry_ratio > 0) and not request.layout
-        # The text layer has no word boxes, no drawing and no layout.
-        plain = not visualize and not request.returnWordBox and not request.layout
+        # The text layer has no word boxes and no drawing.
+        plain = not visualize and not request.returnWordBox
         return Task(
             options=_pipeline_options(request),
             use_text=choose(request.useTextLayer, settings.text_layer) and plain,

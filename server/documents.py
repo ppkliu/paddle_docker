@@ -7,6 +7,7 @@ when it is asked for, so RAM does not grow with the number of pages.
 import ctypes
 import re
 import unicodedata
+from typing import NamedTuple
 
 import cv2
 import pypdfium2 as pdfium
@@ -29,6 +30,7 @@ MAX_BAD_CHARS = 0.01  # unmapped, private use or control characters
 MAX_RARE_HAN = 0.05  # Han characters in no common charset: a wrong character mapping
 MAX_LATIN_EXTENDED = 0.3  # e.g. GBK bytes read as Latin-1
 MIN_ALNUM = 0.5  # shifted encodings turn letters into punctuation
+MIN_GAP = 3  # pixels between two characters that may have a table line between them
 # Drawn on the page but missing from the text layer.
 _VISIBLE_ANNOTATIONS = {
     pdfium_c.FPDF_ANNOT_WIDGET,
@@ -37,6 +39,14 @@ _VISIBLE_ANNOTATIONS = {
     pdfium_c.FPDF_ANNOT_INK,
 }
 _HAN_CHARSETS = ("big5hkscs", "gb2312", "shift_jis", "euc_kr")
+
+
+class Line(NamedTuple):
+    """A line of a text layer; positions are pixels of the rendered page."""
+
+    text: str
+    box: tuple[int, int, int, int]  # left, top, right, bottom
+    gaps: tuple = ()  # (index of the character after the gap, left, right)
 
 
 class PageError(serving_utils.ImageTooLargeError):
@@ -157,17 +167,18 @@ def _read_chars(page, textpage, width: int, height: int):
 
 
 def read_text_layer(page, width: int, height: int):
-    """([(text, (left, top, right, bottom)), ...], None), or (None, the reason to use OCR)."""
+    """([Line, ...], None), or (None, the reason to use OCR)."""
     reason = _layout_reason(page)
     if reason:
         return None, reason
-    lines, text, box, unmapped = [], "", None, 0
+    lines, text, box, gaps, unmapped = [], "", None, [], 0
 
     def end_line():
-        nonlocal text, box
+        nonlocal text, box, gaps
         if text.strip() and box:
-            lines.append((text.strip(), box))
-        text, box = "", None
+            indent = len(text) - len(text.lstrip())
+            lines.append(Line(text.strip(), box, tuple((i - indent, *at) for i, *at in gaps)))
+        text, box, gaps = "", None, []
 
     textpage = page.get_textpage()
     try:
@@ -181,6 +192,8 @@ def read_text_layer(page, width: int, height: int):
                 # Table cells and columns share a line in the PDF; OCR would report them apart.
                 if box and at[0] - box[2] > 2 * max(at[3] - at[1], box[3] - box[1]):
                     end_line()
+                if box and at[0] - box[2] >= MIN_GAP:
+                    gaps.append((len(text), box[2], at[0]))
                 box = (
                     at if box is None
                     else (*map(min, box[:2], at[:2]), *map(max, box[2:], at[2:]))
@@ -191,7 +204,7 @@ def read_text_layer(page, width: int, height: int):
         textpage.close()
     # Some PDFs draw the same text twice in the same place.
     lines = list(dict.fromkeys(lines))
-    reason = garbled_reason("".join(line for line, _ in lines), unmapped)
+    reason = garbled_reason("".join(line.text for line in lines), unmapped)
     return (None, reason) if reason else (lines, None)
 
 

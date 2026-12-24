@@ -45,7 +45,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import ocr_api
 from alerts import Alerts
 from guard import Guard
-from layout import layout_config, require_packages
+from layout import LayoutPipeline, layout_config, require_packages
 from paddlex import create_pipeline
 from paddlex.inference.pipelines import load_pipeline_config
 from paddlex.inference.serving.basic_serving import create_pipeline_app, run_server
@@ -588,7 +588,7 @@ def main() -> None:
         pipeline = create_pipeline(config=layout, device=target)
         if device_argmax and target.startswith("gpu"):
             _use_device_argmax(pipeline._pipeline.general_ocr_pipeline)
-        return pipeline
+        return LayoutPipeline(pipeline)
 
     log.info("pipeline config: %s, device: %s", args.pipeline, device)
     if device.startswith("gpu"):

@@ -164,7 +164,8 @@ def _fill(cells, xs, ys, texts, boxes):
         for row in rows:
             row.sort(key=lambda item: item[2])
             for line, following in zip(row, row[1:]):
-                if following[2] - line[3] > 2 * (line[1] - line[0]):
+                height = max(line[1] - line[0], following[1] - following[0])  # a bullet is low
+                if following[2] - line[3] > 2 * height:
                     return None  # too far apart for one cell: a line between columns is missing
             for line in row:
                 text = join(text, line[4].strip())
@@ -209,8 +210,12 @@ def _to_html(contents) -> str:
     return "<table>" + "".join(f"<tr>{''.join(cells)}</tr>" for cells in rows.values()) + "</table>"
 
 
-def ruled_table(image, box, texts, boxes) -> str | None:
-    """HTML of the table inside `box`; texts and boxes are the text lines of the whole page."""
+def ruled_table(image, box, texts, boxes, tight: bool = False) -> str | None:
+    """HTML of the table inside `box`; texts and boxes are the text lines of the whole page.
+
+    tight: the boxes come from a PDF. They end at the ink of the characters, so they are lower
+    than the boxes of OCR, and strokes of large letters would be taken for lines.
+    """
     boxes = [[int(v) for v in b] for b in boxes]  # PaddleX's are int16, too small for an area
     inside = [
         (text, b) for text, b in zip(texts, boxes)
@@ -218,7 +223,7 @@ def ruled_table(image, box, texts, boxes) -> str | None:
     ]  # fmt: skip
     if len(inside) < 4:
         return None
-    text_height = float(np.median([b[3] - b[1] for _, b in inside]))
+    text_height = float(np.median([b[3] - b[1] for _, b in inside])) * (1.5 if tight else 1)
     margin = 6
     x0, y0 = (max(0, int(v) - margin) for v in box[:2])
     crop = image[y0 : int(box[3]) + margin, x0 : int(box[2]) + margin]
