@@ -26,7 +26,7 @@ cd <部署目錄>
 git clone https://github.com/ppkliu/paddle_docker.git
 cd paddle_docker
 
-# 步驟 3：設定。多數情況只需要看 PADDLEOCR_PORT，其他用預設即可
+# 步驟 3：設定。看 PADDLEOCR_PORT；要 markdown 與表格時，OCR_LAYOUT 改成 1；其他用預設即可
 cp .env.example .env
 
 # 步驟 4：建置（約 20–30 分鐘，主要在下載 base image 與 Paddle wheel）
@@ -89,6 +89,8 @@ docker tag paddleocr:latest paddleocr:prev     # 保留舊 image，回退用
 ./run.sh restart                               # down + up，會重新挑選 GPU
 ./run.sh status && ./run.sh test
 ```
+
+更新後的完整測試步驟見 [REMOTE_TEST.md](REMOTE_TEST.md)。
 
 | 改了什麼 | 需要做的事 |
 |----------|------------|

@@ -9,6 +9,7 @@
 | | [ZH_TESTING.md](usage/ZH_TESTING.md) | 中文測試資料放哪裡、現有測試集、評估指令與目前結果 |
 | | [QUALITY_PERF_TESTING.md](usage/QUALITY_PERF_TESTING.md) | 轉檔品質與效能怎麼測、門檻、結果怎麼判讀 |
 | `ops/` 維運程序 | [REMOTE_DEPLOY.md](ops/REMOTE_DEPLOY.md) | 遠端 GPU 主機的第一次部署、更新重建、離線搬運、回退、已知陷阱 |
+| | [REMOTE_TEST.md](ops/REMOTE_TEST.md) | 部署或更新後怎麼測：驗收、大檔、文字來源、表格、速度 |
 | | [DRIVER_UPGRADE_CUDA13.md](ops/DRIVER_UPGRADE_CUDA13.md) | NVIDIA driver 升級到 580（CUDA 13）的步驟與回退 |
 | `reports/` 實測紀錄 | [RESOURCE_USAGE.md](reports/RESOURCE_USAGE.md) | 磁碟、RAM、VRAM 用量與處理速度實測，含調校前後 A/B 對照 |
 | | [verify-env.result.txt](reports/verify-env.result.txt) | `verify-env.sh` 某次的輸出。該主機無外網，結果不能當作驗證依據 |
