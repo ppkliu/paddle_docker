@@ -17,6 +17,7 @@ import documents  # noqa: E402
 import layout  # noqa: E402
 import ocr_api  # noqa: E402
 import paragraphs  # noqa: E402
+from merge_text import Piece, merge  # noqa: E402
 
 SENTENCE = "The quarterly report was approved by the board"
 
@@ -108,11 +109,18 @@ class TextLayerTest(unittest.TestCase):
         cases = {
             "too little text": text_at(100, 742, "Title"),
             "hidden text": text_at(100, 742, SENTENCE, "3 Tr"),
-            "images": sentence + "q 400 0 0 400 50 50 cm /Im1 Do Q",
-            "too many drawings": sentence + "0 0 m 9 9 l S\n" * 1001,
+            # 有大圖，但文字是舊的 OCR 結果：仍然不能用
+            "hidden text ": "q 400 0 0 400 50 50 cm /Im1 Do Q " + text_at(100, 742, SENTENCE, "3 Tr"),
         }
         for expected, content in cases.items():
-            self.assertEqual(self.read(content), (None, expected))
+            self.assertEqual(self.read(content), (None, expected.strip()))
+        # 文字可用，但頁面上可能還有別的字
+        for expected, content in {
+            "images": sentence + "q 400 0 0 400 50 50 cm /Im1 Do Q",
+            "too many drawings": sentence + "0 0 m 9 9 l S\n" * 1001,
+        }.items():
+            lines, reason = self.read(content)
+            self.assertEqual(([line.text for line in lines], reason), ([SENTENCE], expected))
 
     def test_small_logo_is_allowed(self):
         lines, _ = self.read(text_at(100, 742, SENTENCE) + "q 40 0 0 40 50 50 cm /Im1 Do Q")
@@ -248,6 +256,84 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(caught.exception.status_code, 422)
 
 
+class MergeTest(unittest.TestCase):
+    """文字層優先，OCR 補上文字層沒有的部分。"""
+
+    def setUp(self):
+        self.image = np.full((400, 400, 3), 255, np.uint8)
+        self.image[::3] = 0  # 到處都看得到東西
+        self.lines = [
+            ("Reviewer", (10, 10, 90, 24)), ("Alice Chen", (100, 10, 190, 24)),
+            ("Approved by the board", (10, 200, 190, 214)),
+        ]  # fmt: skip
+
+    def merge(self, *read):
+        merged = merge(self.image, self.lines, [Piece(*piece) for piece in read])
+        return merged and [(piece.text, piece.score) for piece in merged]
+
+    def test_text_layer_wins_and_ocr_adds_the_rest(self):
+        got = self.merge(
+            ("Reviewer", (8, 8, 92, 26), 0.99),  # 旁邊的人名被印章壓住，OCR 沒讀到
+            ("Approvcd by tne board", (8, 198, 192, 216), 0.9),
+            ("label in a picture", (20, 100, 150, 120), 0.7),
+        )
+        self.assertEqual(got, [
+            ("Reviewer", 1.0), ("Alice Chen", 1.0), ("Approved by the board", 1.0),
+            ("label in a picture", 0.7),
+        ])  # fmt: skip
+
+    def test_lines_stay_where_ocr_found_them(self):
+        self.lines = [("3", (14, 10, 19, 20)), ("Name   Alice", (100, 10, 200, 24))]
+        read = [("3", (8, 5, 24, 25), 0.9), ("Narne", (98, 8, 140, 26), 0.8), ("Alice", (160, 8, 202, 26), 0.9)]
+        merged = merge(self.image, self.lines, [Piece(*piece) for piece in read])
+        self.assertEqual([piece.box for piece in merged], [box for _, box, _ in read])  # 不重複
+        self.assertEqual([merged[0].text, merged[2].text], ["3", "Alice"])
+
+    def test_line_of_which_ocr_has_only_a_part_is_replaced(self):
+        self.lines = [("Reviewer Alice Chen", (10, 10, 190, 24))]
+        self.assertEqual(
+            self.merge(("Reviewer", (8, 8, 92, 26), 0.99)), [("Reviewer Alice Chen", 1.0)]
+        )
+
+    def test_text_layer_that_lacks_characters_does_not_replace_them(self):
+        self.lines = [("Reviewer", (10, 10, 90, 24)), ("know 30", (100, 10, 190, 24)), ("m", (60, 100, 90, 114))]
+        got = self.merge(
+            ("Reviewer", (8, 8, 92, 26), 0.99), ("know 30°,", (98, 8, 192, 26), 0.9),
+            ("6m", (55, 98, 70, 116), 0.9),
+        )  # fmt: skip
+        self.assertEqual([text for text, _ in got], ["Reviewer", "know 30°,", "6m"])
+
+    def test_cells_that_are_one_line_in_the_pdf_stay_apart(self):
+        self.lines = [("24m2 6m 4m", (20, 10, 340, 36))]  # 由右往左畫
+        got = self.merge(
+            ("6m", (13, 5, 74, 40), 0.9), ("4m", (135, 5, 197, 40), 0.9), ("24m²", (247, 5, 345, 40), 0.9)
+        )
+        self.assertEqual([text for text, _ in got], ["6m", "4m", "24m2"])
+
+    def test_text_that_cannot_be_seen_is_left_out(self):
+        self.image[5:30, 95:195] = 255  # 被蓋住
+        got = self.merge(("Reviewer", (8, 8, 92, 26), 0.99))
+        self.assertNotIn(("Alice Chen", 1.0), got)
+
+    def test_wrongly_mapped_text_layer_is_not_used(self):
+        self.assertIsNone(self.merge(("Ergebnis 2024", (8, 8, 192, 26), 0.99)))
+        self.assertIsNone(self.merge(("far away", (300, 300, 390, 320), 0.99)))
+
+    def test_page_fields(self):
+        source = FakeSource(1)
+        lines = [("abcdef", (20, 40, 60, 80)), ("lost", (20, 4, 60, 14))]
+        source.text = lambda index: (lines, "images")
+        source.image = lambda index, zoom=1.0: self.image
+        task = ocr_api.Task({"use_doc_orientation_classify": None}, True, 0)
+        pipeline = FakePipeline(item("abcdeX", 0.9))
+        page = ocr_api.process(pipeline, source, task)[0]
+        self.assertEqual(page["prunedResult"]["rec_texts"], ["lost", "abcdef"])
+        self.assertEqual((page["textSource"], page["confidence"]), ("mixed", 1.0))
+        self.assertFalse(pipeline.calls[0][1]["use_doc_orientation_classify"])
+        page = ocr_api.process(FakePipeline(item("unlike", 0.9)), source, task)[0]
+        self.assertEqual((page["prunedResult"]["rec_texts"], page["textSource"]), (["unlike"], "ocr"))
+
+
 class FakeLayout:
     """像 PP-StructureV3：把頁面交給 general_ocr_pipeline，並改動它的結果。"""
 
@@ -258,7 +344,7 @@ class FakeLayout:
 
     def ocr(self, images, **options):
         self.ocr_calls += 1
-        yield {"rec_texts": ["from ocr"]}
+        yield {"rec_texts": ["from ocr"], "rec_boxes": [[50, 60, 79, 70]], "rec_scores": [0.9]}
 
     def predict(self, images, **options):
         self.options = options
@@ -279,6 +365,20 @@ class LayoutTextTest(unittest.TestCase):
         self.assertEqual(result["rec_texts"], ["from ocr"])
         self.assertEqual((fake.ocr_calls, fake.options["use_doc_unwarping"]), (1, True))
         self.assertEqual(lines, [("text", (1, 2, 30, 14))])
+
+    def test_incomplete_text_layer_is_completed(self):
+        fake = FakeLayout()
+        pipeline = layout.LayoutPipeline(fake)
+        image = np.zeros((100, 80, 3), np.uint8)
+        image[::2] = 255
+        lines = [("from ocr!", (50, 60, 79, 70)), ("text", (1, 2, 30, 14))]
+        result = next(pipeline.predict([image], text_lines=lines, complete=False))
+        self.assertEqual(result["rec_texts"], ["text", "from ocr!"])
+        self.assertEqual((fake.ocr_calls, result[layout.TEXT_SOURCE]), (1, "mixed"))
+        other = [("something else", (50, 60, 79, 70))]
+        result = next(pipeline.predict([image], text_lines=other, complete=False))
+        self.assertEqual(result["rec_texts"], ["from ocr"])
+        self.assertNotIn(layout.TEXT_SOURCE, result)
 
     def test_pictures_are_returned_only_when_asked_for(self):
         class Item:
