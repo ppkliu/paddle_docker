@@ -10,7 +10,7 @@ Compared with PaddleX's own handler:
 - A page with too much low-confidence text is run again at a higher resolution, and is marked
   needsReview if that does not help (retryLowConfidence).
 - Lines can be joined into paragraphs (mergeLines), or the page can go through layout and
-  table recognition and come back as markdown (layout).
+  table recognition and come back as markdown (layout), with its pictures (returnImages).
 - The same file with the same options is answered from memory (useCache).
 """
 
@@ -22,7 +22,7 @@ import logging
 import threading
 import zlib
 from collections import OrderedDict
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
 import numpy as np
 from documents import open_source
@@ -64,6 +64,7 @@ class Request(InferRequest):
     pages: Optional[str] = None  # e.g. "1-5,8"; None = all
     mergeLines: bool = False
     layout: bool = False
+    returnImages: bool = False  # with layout: the pictures in the markdown
 
 
 class Page(OCRResult):
@@ -76,6 +77,7 @@ class Page(OCRResult):
     paragraphs: Optional[List[str]] = None
     markdown: Optional[str] = None
     blocks: Optional[List[dict]] = None
+    images: Optional[Dict[str, str]] = None  # {path in this page's markdown: JPEG as base64}
 
 
 class Result(InferResult):
@@ -231,9 +233,10 @@ class Task:
     retry_ratio: float = 0
     merge_lines: bool = False
     layout: bool = False
+    return_images: bool = False
 
 
-def analyze(pipeline, image, options, lines=None):
+def analyze(pipeline, image, options, lines=None, pictures=False):
     """Layout of one page: (OCR item for drawing, OCR result, page fields).
 
     The text is recognized, or taken from `lines` when the PDF has it.
@@ -250,7 +253,10 @@ def analyze(pipeline, image, options, lines=None):
             "lowConfidenceRatio": low,
             "needsReview": low is not None and low >= Settings.retry_ratio,
         }
-    fields.update(markdown=markdown_of(item), blocks=blocks_of(item))
+    markdown, images = markdown_of(item, pictures)
+    fields.update(markdown=markdown, blocks=blocks_of(item))
+    if pictures:
+        fields["images"] = images
     return item["overall_ocr_res"], result, fields
 
 
@@ -273,7 +279,9 @@ def process_page(pipeline, source, index: int, task: Task, draw=None) -> dict:
         if reason:
             log.debug("page %d: OCR (%s)", source.page_number(index), reason)
         if task.layout:
-            item, result, fields = analyze(pipeline, image, task.options, lines)
+            item, result, fields = analyze(
+                pipeline, image, task.options, lines, task.return_images
+            )
         else:
             item, zoom, fields = recognize(
                 pipeline, source, index, image, task.options, task.retry_ratio
@@ -376,6 +384,7 @@ def install(app, pipeline, settings: Settings, layout_pipeline=None) -> ResultCa
             retry_ratio=(settings.retry_ratio or Settings.retry_ratio) if retry else 0,
             merge_lines=request.mergeLines,
             layout=request.layout,
+            return_images=request.returnImages and request.layout,
         )
 
     @primary_operation(app, INFER_ENDPOINT, "infer")

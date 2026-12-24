@@ -168,8 +168,10 @@ def _fill(cells, xs, ys, texts, boxes):
                 if following[2] - line[3] > 2 * height:
                     return None  # too far apart for one cell: a line between columns is missing
             for line in row:
-                text = join(text, line[4].strip())
-        joined[cell] = text
+                # A space at the end was in the PDF: the line was cut there.
+                text = text + line[4].strip() if text.endswith(" ") else join(text, line[4].strip())
+                text += " " * line[4].endswith(" ")
+        joined[cell] = text.strip()
     return joined
 
 

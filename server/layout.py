@@ -1,6 +1,8 @@
 """Layout and table recognition: PaddleX's PP-StructureV3 with this service's OCR models."""
 
+import base64
 import copy
+import io
 import logging
 import re
 
@@ -11,7 +13,9 @@ from tables import CONTRAST, ruled_table
 
 log = logging.getLogger("ocr-serve")
 
-# Pictures are cut out of the page by PP-StructureV3 but not returned by this service.
+PICTURE_QUALITY = 90
+
+# Pictures are left out unless they are asked for.
 _PICTURE = re.compile(r"!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>|<div[^>]*>\s*</div>")
 _OCR_OPTIONS = (
     "use_doc_orientation_classify",
@@ -66,10 +70,10 @@ def is_sideways(lines) -> bool:
 
 
 def split_at_rules(image, lines) -> list[tuple]:
-    """[(text, box)], with the lines cut where a vertical ruling line crosses them.
+    """[(text, box)], with the lines cut at vertical ruling lines and at wide gaps.
 
-    Cells that are close together can be one line in the PDF. A text across two cells
-    belongs to neither, and would be missing from the table.
+    Cells that are close together, also those of two tables side by side, can be one line in
+    the PDF. A text across two cells belongs to neither, and would be missing from the table.
     """
     pieces = []
     for text, box, *gaps in lines:
@@ -78,8 +82,13 @@ def split_at_rules(image, lines) -> list[tuple]:
         beyond = max(2, (y1 - y0) // 3)  # a ruling line is taller than the text, a letter is not
         for index, gap_left, gap_right in gaps[0] if gaps else ():
             area = image[max(0, y0 - beyond) : y1 + beyond, max(0, gap_left) : gap_right].astype(np.int16)
-            if area.size and _has_rule(area):
-                pieces.append((text[start:index].strip(), (left, y0, gap_left, y1)))
+            # Words are less than the height of the line apart, also in justified text.
+            wide = gap_right - gap_left > y1 - y0
+            if wide or (area.size and _has_rule(area)):
+                piece = text[start:index].strip()
+                if wide and text[index - 1].isspace():
+                    piece += " "  # outside a table the pieces are joined again: "1. Title"
+                pieces.append((piece, (left, y0, gap_left, y1)))
                 start, left = index, gap_right
         pieces.append((text[start:].strip(), (left, y0, x1, y1)))
     return pieces
@@ -160,9 +169,24 @@ def read_ruled_tables(item, tight: bool = False) -> None:
             block.content = table or block.content
 
 
-def markdown_of(item) -> str:
-    text = _PICTURE.sub("", item._to_markdown(pretty=False)["markdown_texts"])
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+def markdown_of(item, pictures: bool = False) -> tuple[str, dict[str, str]]:
+    """(markdown, {path in the markdown: JPEG as base64}); no pictures unless asked for."""
+    markdown = item._to_markdown(pretty=False)
+    text, images = markdown["markdown_texts"], {}
+    if pictures:
+        # Tables are cut out as well; only what the markdown refers to is returned.
+        images = {
+            path: _jpeg(image) for path, image in markdown["markdown_images"].items() if path in text
+        }
+    else:
+        text = _PICTURE.sub("", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip(), images
+
+
+def _jpeg(image) -> str:
+    buffer = io.BytesIO()
+    image.convert("RGB").save(buffer, "JPEG", quality=PICTURE_QUALITY)
+    return base64.b64encode(buffer.getvalue()).decode()
 
 
 def blocks_of(item) -> list[dict]:
