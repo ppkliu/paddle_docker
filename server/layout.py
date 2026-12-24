@@ -7,6 +7,7 @@ import logging
 import re
 
 import numpy as np
+from merge_text import merge, pieces_of, polygons
 from paddlex.inference.pipelines import load_pipeline_config
 from paddlex.inference.pipelines.ocr.result import OCRResult
 from tables import CONTRAST, ruled_table
@@ -14,6 +15,7 @@ from tables import CONTRAST, ruled_table
 log = logging.getLogger("ocr-serve")
 
 PICTURE_QUALITY = 90
+TEXT_SOURCE = "text_source"  # in the OCR result; missing = OCR
 
 # Pictures are left out unless they are asked for.
 _PICTURE = re.compile(r"!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>|<div[^>]*>\s*</div>")
@@ -106,6 +108,7 @@ class _PageText:
     def __init__(self, ocr):
         self._ocr = ocr
         self.lines = None  # the text layer of the page being processed; None = use OCR
+        self.complete = True  # whether the text layer has all of the text
 
     def __getattr__(self, name):
         return getattr(self._ocr, name)
@@ -114,10 +117,16 @@ class _PageText:
         if self.lines is None:
             yield from self._ocr(images, **options)
             return
-        lines = split_at_rules(images[0], self.lines)
+        lines = [(*line, 1.0) for line in split_at_rules(images[0], self.lines)]
+        if not self.complete:
+            read = next(iter(self._ocr(images, **options)))
+            lines = merge(images[0], lines, pieces_of(read))
+            if lines is None:
+                yield read
+                return
         # PP-StructureV3 changes the lists, so none of them may be shared.
-        boxes = np.array([box for _, box in lines], dtype=np.int32)
-        polys = [np.array([[a, b], [c, b], [c, d], [a, d]]) for a, b, c, d in boxes]
+        boxes = np.array([box for _, box, _ in lines], dtype=np.int32)
+        polys = polygons(boxes)
         yield OCRResult({
             "input_path": None,
             "page_index": None,
@@ -130,9 +139,10 @@ class _PageText:
             "dt_polys": list(polys),
             "rec_polys": list(polys),
             "rec_boxes": boxes,
-            "rec_texts": [text for text, _ in lines],
-            "rec_scores": [1.0] * len(lines),
+            "rec_texts": [text for text, _, _ in lines],
+            "rec_scores": [score for _, _, score in lines],
             "vis_fonts": [],
+            TEXT_SOURCE: "textLayer" if self.complete else "mixed",
         })
 
 
@@ -144,11 +154,11 @@ class LayoutPipeline:
         inner = pipeline._pipeline
         self._text = inner.general_ocr_pipeline = _PageText(inner.general_ocr_pipeline)
 
-    def predict(self, images, text_lines=None, **options):
+    def predict(self, images, text_lines=None, complete=True, **options):
         if text_lines is not None:
             # The boxes of the lines are positions on the page as it is.
             options.update(use_doc_orientation_classify=False, use_doc_unwarping=False)
-        self._text.lines = text_lines
+        self._text.lines, self._text.complete = text_lines, complete
         try:
             yield from self._pipeline.predict(images, **options)
         finally:
@@ -200,7 +210,7 @@ def blocks_of(item) -> list[dict]:
 def ocr_result(item) -> dict:
     """What /ocr returns for a page, from the OCR done inside PP-StructureV3."""
     result = item.json["res"]
-    ocr = {k: v for k, v in result["overall_ocr_res"].items() if k != "rec_labels"}
+    ocr = {k: v for k, v in result["overall_ocr_res"].items() if k not in ("rec_labels", TEXT_SOURCE)}
     if "doc_preprocessor_res" in result:
         ocr["doc_preprocessor_res"] = result["doc_preprocessor_res"]
     return ocr

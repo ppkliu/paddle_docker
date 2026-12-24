@@ -22,8 +22,9 @@ from paddlex.inference.utils.pdf_rendering import (
 from paddlex.inference.utils.pdfium_lock import pdfium_lock
 from paddlex.utils.flags import PDF_MIN_RENDER_SCALE, PDF_RENDER_SCALE
 
-# A text layer is used only when the page passes every one of these checks. A rejected page
-# goes through OCR, so being too strict costs time while being too loose costs text.
+# A text layer is used alone only when the page passes every one of these checks. If it is good
+# but may lack something the page shows, OCR completes it; if it cannot be trusted, the page
+# goes through OCR alone. Being too strict costs time while being too loose costs text.
 MIN_CHARS = 20
 MAX_IMAGE_SHARE = 0.05  # of the page area: larger images may contain text
 MAX_PATHS = 1000  # text converted to outlines
@@ -107,32 +108,35 @@ def _normalize(char: str) -> str:
     return char
 
 
-def _layout_reason(page) -> str | None:
-    """Why the text layer may not match what the page shows, or None."""
-    raw = page.raw
+def _layout_reasons(page) -> tuple[str | None, str | None]:
+    """(why the text layer cannot be used, why it may lack something the page shows)."""
+    raw, incomplete = page.raw, None
     for i in range(pdfium_c.FPDFPage_GetAnnotCount(raw)):
         annotation = pdfium_c.FPDFPage_GetAnnot(raw, i)
         subtype = pdfium_c.FPDFAnnot_GetSubtype(annotation)
         pdfium_c.FPDFPage_CloseAnnot(annotation)
         if subtype in _VISIBLE_ANNOTATIONS:
-            return "form fields or annotations"
+            incomplete = "form fields or annotations"
     width, height = page.get_size()
     image_area, paths = 0.0, 0
     for obj in page.get_objects(max_depth=15):
         if obj.type == pdfium_c.FPDF_PAGEOBJ_TEXT:
             mode = pdfium_c.FPDFTextObj_GetTextRenderMode(obj.raw)
             if mode in (pdfium_c.FPDF_TEXTRENDERMODE_INVISIBLE, pdfium_c.FPDF_TEXTRENDERMODE_CLIP):
-                return "hidden text"  # the old OCR result inside a scanned PDF
+                return "hidden text", None  # the old OCR result inside a scanned PDF
         elif obj.type == pdfium_c.FPDF_PAGEOBJ_IMAGE:
             if obj.level > 0:
-                return "image inside a form"  # its size on the page is not known here
+                incomplete = "image inside a form"  # its size on the page is not known here
+                continue
             left, bottom, right, top = obj.get_bounds()
             image_area += max(0, right - left) * max(0, top - bottom)
         elif obj.type == pdfium_c.FPDF_PAGEOBJ_PATH:
             paths += 1
     if image_area > MAX_IMAGE_SHARE * width * height:
-        return "images"
-    return "too many drawings" if paths > MAX_PATHS else None
+        incomplete = "images"
+    if paths > MAX_PATHS:
+        incomplete = "too many drawings"
+    return None, incomplete
 
 
 def _read_chars(page, textpage, width: int, height: int):
@@ -168,8 +172,11 @@ def _read_chars(page, textpage, width: int, height: int):
 
 
 def read_text_layer(page, width: int, height: int):
-    """([Line, ...], None), or (None, the reason to use OCR)."""
-    reason = _layout_reason(page)
+    """([Line, ...], None), or (None, the reason to use OCR).
+
+    Both = the lines are good, but OCR is needed as well.
+    """
+    reason, incomplete = _layout_reasons(page)
     if reason:
         return None, reason
     lines, text, box, gaps, unmapped = [], "", None, [], 0
@@ -206,7 +213,7 @@ def read_text_layer(page, width: int, height: int):
     # Some PDFs draw the same text twice in the same place.
     lines = list(dict.fromkeys(lines))
     reason = garbled_reason("".join(line.text for line in lines), unmapped)
-    return (None, reason) if reason else (lines, None)
+    return (None, reason) if reason else (lines, incomplete)
 
 
 class PdfSource:

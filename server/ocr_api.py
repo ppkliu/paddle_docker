@@ -6,7 +6,8 @@ Compared with PaddleX's own handler:
   image is dropped as soon as the page is done.
 - Selected pages can be processed instead of the whole file (pages).
 - A PDF page with a trustworthy text layer is read directly (useTextLayer); with layout, only
-  the layout and the tables are recognized and the text still comes from the PDF.
+  the layout and the tables are recognized and the text still comes from the PDF. If the page
+  also has large pictures, stamps or drawings, OCR adds the text that is only in those.
 - A page with too much low-confidence text is run again at a higher resolution, and is marked
   needsReview if that does not help (retryLowConfidence).
 - Lines can be joined into paragraphs (mergeLines), or the page can go through layout and
@@ -28,6 +29,7 @@ import numpy as np
 from documents import open_source
 from fastapi import HTTPException
 from layout import (
+    TEXT_SOURCE,
     blocks_of,
     is_sideways,
     layout_options,
@@ -35,6 +37,7 @@ from layout import (
     ocr_result,
     read_ruled_tables,
 )
+from merge_text import merge, pieces_of
 from paddlex.inference.serving.basic_serving._app import primary_operation
 from paddlex.inference.serving.basic_serving._pipeline_apps._common import common
 from paddlex.inference.serving.basic_serving._pipeline_apps._common import ocr as ocr_common
@@ -69,7 +72,7 @@ class Request(InferRequest):
 
 class Page(OCRResult):
     page: int  # in the file, from 1
-    textSource: Literal["ocr", "textLayer"]
+    textSource: Literal["ocr", "textLayer", "mixed"]  # mixed = the text layer, completed by OCR
     confidence: Optional[float] = None
     lowConfidenceRatio: Optional[float] = None
     retried: bool = False
@@ -174,7 +177,7 @@ def _unzoom(value, zoom: float):
     return int(round(value / zoom))
 
 
-def text_layer_result(lines) -> dict:
+def text_layer_result(lines, scores=None) -> dict:
     """The fields of an OCR result, for text read from the PDF."""
     boxes = [list(line[1]) for line in lines]
     polys = [[[x0, y0], [x1, y0], [x1, y1], [x0, y1]] for x0, y0, x1, y1 in boxes]
@@ -184,7 +187,7 @@ def text_layer_result(lines) -> dict:
         "text_type": "general",
         "return_word_box": False,
         "rec_texts": [line[0] for line in lines],
-        "rec_scores": [1.0] * len(lines),
+        "rec_scores": scores or [1.0] * len(lines),
         "rec_polys": polys,
         "rec_boxes": boxes,
     }
@@ -199,7 +202,7 @@ def _checked(item):
 def recognize(pipeline, source, index, image, options, retry_ratio):
     """OCR one page: (result, zoom of its coordinates, page fields for the response)."""
     item = _checked(pipeline.predict(image, **options))
-    mean, low = score(item["rec_texts"], item["rec_scores"])
+    low = _confidence(item)["lowConfidenceRatio"]
     zoom, retried = 1.0, False
     if retry_ratio > 0 and low is not None and low >= retry_ratio:
         retried = True
@@ -213,14 +216,7 @@ def recognize(pipeline, source, index, image, options, retry_ratio):
         if second is not None and is_better(second, item):
             # The pixel limit may have reduced the zoom that was asked for.
             item, zoom = second, larger.shape[1] / image.shape[1]
-            mean, low = score(item["rec_texts"], item["rec_scores"])
-    fields = {
-        "textSource": "ocr",
-        "confidence": mean,
-        "lowConfidenceRatio": low,
-        "retried": retried,
-        "needsReview": low is not None and low >= (retry_ratio or Settings.retry_ratio),
-    }
+    fields = {"textSource": "ocr", "retried": retried, **_confidence(item, retry_ratio)}
     return item, zoom, fields
 
 
@@ -236,23 +232,51 @@ class Task:
     return_images: bool = False
 
 
-def analyze(pipeline, image, options, lines=None, pictures=False):
+def recognize_rest(pipeline, source, index, image, lines, options, retry_ratio):
+    """A page whose text layer may be incomplete: (result, page fields)."""
+    # The positions in the text layer are those of the page as it is.
+    options = {**options, "use_doc_orientation_classify": False, "use_doc_unwarping": False}
+    item, zoom, fields = recognize(pipeline, source, index, image, options, retry_ratio)
+    result = _page_result(item, zoom)
+    pieces = merge(image, lines, pieces_of(result))
+    if pieces is None:
+        log.info("page %d: the text layer differs from the page", source.page_number(index))
+        return result, fields
+    result = text_layer_result(pieces, [piece.score for piece in pieces])
+    return result, {**fields, **_confidence(result, retry_ratio), "textSource": "mixed"}
+
+
+def _page_result(item, zoom: float) -> dict:
+    result = item.json["res"]
+    if zoom != 1.0:
+        result.update({k: _unzoom(result[k], zoom) for k in _POSITIONS if k in result})
+    return result
+
+
+def _confidence(result, retry_ratio: float = 0) -> dict:
+    mean, low = score(result["rec_texts"], result["rec_scores"])
+    return {
+        "confidence": mean,
+        "lowConfidenceRatio": low,
+        "needsReview": low is not None and low >= (retry_ratio or Settings.retry_ratio),
+    }
+
+
+def analyze(pipeline, image, options, lines=None, pictures=False, complete=True):
     """Layout of one page: (OCR item for drawing, OCR result, page fields).
 
-    The text is recognized, or taken from `lines` when the PDF has it.
+    The text is recognized, or taken from `lines` when the PDF has it. OCR adds what is
+    missing if they are not complete.
     """
-    item = _checked(pipeline.predict(image, text_lines=lines, **layout_options(options)))
-    read_ruled_tables(item, tight=lines is not None)
+    item = _checked(
+        pipeline.predict(image, text_lines=lines, complete=complete, **layout_options(options))
+    )
+    origin = item["overall_ocr_res"].get(TEXT_SOURCE, "ocr")
+    read_ruled_tables(item, tight=origin == "textLayer")
     result = ocr_result(item)
-    fields = {"textSource": "textLayer"}
-    if lines is None:
-        mean, low = score(result["rec_texts"], result["rec_scores"])
-        fields = {
-            "textSource": "ocr",
-            "confidence": mean,
-            "lowConfidenceRatio": low,
-            "needsReview": low is not None and low >= Settings.retry_ratio,
-        }
+    fields = {"textSource": origin}
+    if origin != "textLayer":
+        fields.update(_confidence(result))
     markdown, images = markdown_of(item, pictures)
     fields.update(markdown=markdown, blocks=blocks_of(item))
     if pictures:
@@ -266,13 +290,13 @@ def process_page(pipeline, source, index: int, task: Task, draw=None) -> dict:
         lines, reason = source.text(index) if task.use_text else (None, None)
         if lines and task.layout and is_sideways(lines):
             lines, reason = None, "sideways text"
-        if lines is None or task.layout:
+        if lines is None or reason or task.layout:
             image = source.image(index)
     except Exception as e:
         number = source.page_number(index)
         log.warning("cannot read page %d: %s", number, e)
         raise HTTPException(422, f"Page {number} cannot be read") from e
-    if lines is not None and not task.layout:
+    if lines is not None and not reason and not task.layout:
         result, images = text_layer_result(lines), {}
         fields = {"textSource": "textLayer"}
     else:
@@ -280,15 +304,18 @@ def process_page(pipeline, source, index: int, task: Task, draw=None) -> dict:
             log.debug("page %d: OCR (%s)", source.page_number(index), reason)
         if task.layout:
             item, result, fields = analyze(
-                pipeline, image, task.options, lines, task.return_images
+                pipeline, image, task.options, lines, task.return_images, complete=not reason
+            )
+        elif lines is not None:
+            item = None  # only drawn when the text layer is not used
+            result, fields = recognize_rest(
+                pipeline, source, index, image, lines, task.options, task.retry_ratio
             )
         else:
             item, zoom, fields = recognize(
                 pipeline, source, index, image, task.options, task.retry_ratio
             )
-            result = item.json["res"]
-            if zoom != 1.0:
-                result.update({k: _unzoom(result[k], zoom) for k in _POSITIONS if k in result})
+            result = _page_result(item, zoom)
         result = common.prune_result(result)
         images = draw(index, image, item) if draw else {}
     page = {"page": source.page_number(index), "prunedResult": result, **images, **fields}
