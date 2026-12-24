@@ -11,6 +11,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server"))
 import documents  # noqa: E402
+import layout  # noqa: E402
 import ocr_api  # noqa: E402
 import paragraphs  # noqa: E402
 
@@ -56,7 +57,7 @@ class TextLayerTest(unittest.TestCase):
     def test_digital_page_is_read_with_positions(self):
         lines, reason = self.read(text_at(100, 742, SENTENCE) + text_at(100, 700, "Second line"))
         self.assertIsNone(reason)
-        self.assertEqual([text for text, _ in lines], [SENTENCE, "Second line"])
+        self.assertEqual([line.text for line in lines], [SENTENCE, "Second line"])
         left, top, right, bottom = lines[0][1]  # 倍率 2：x=100 -> 200，y=842-742 -> 200
         self.assertAlmostEqual(left, 200, delta=6)
         self.assertAlmostEqual(bottom, 200, delta=8)
@@ -68,7 +69,18 @@ class TextLayerTest(unittest.TestCase):
 
     def test_columns_on_one_line_are_split(self):
         lines, _ = self.read(text_at(50, 700, SENTENCE) + text_at(450, 700, "1,234"))
-        self.assertEqual([text for text, _ in lines], [SENTENCE, "1,234"])
+        self.assertEqual([line.text for line in lines], [SENTENCE, "1,234"])
+
+    def test_close_cells_are_split_at_the_line_between_them(self):
+        cells = text_at(100, 700, "Left cell name") + text_at(190, 700, "Right cell")
+        lines, _ = self.read(text_at(100, 742, SENTENCE) + cells)
+        self.assertEqual(len(lines), 2)  # 兩格在 PDF 裡是同一行
+        self.assertEqual(len(layout.split_at_rules(self.source.image(0), lines)), 2)
+
+        lines, _ = self.read(text_at(100, 742, SENTENCE) + cells + "185 690 m 185 720 l S\n")
+        pieces = layout.split_at_rules(self.source.image(0), lines)
+        self.assertEqual([text for text, _ in pieces], [SENTENCE, "Left cell name", "Right cell"])
+        self.assertTrue(pieces[1][1][2] < 370 < pieces[2][1][0])  # x=185，倍率 2
 
     def test_rotated_page_keeps_positions_inside_the_page(self):
         lines, _ = self.read(text_at(100, 742, SENTENCE), page_extra="/Rotate 90")
@@ -221,6 +233,45 @@ class ProcessTest(unittest.TestCase):
         with self.assertRaises(ocr_api.HTTPException) as caught:
             self.run_pages(FakePipeline(item("x", 0.99)), FakeSource(2, fail_at=1))
         self.assertEqual(caught.exception.status_code, 422)
+
+
+class FakeLayout:
+    """像 PP-StructureV3：把頁面交給 general_ocr_pipeline，並改動它的結果。"""
+
+    def __init__(self):
+        self._pipeline = self
+        self.general_ocr_pipeline = self.ocr
+        self.ocr_calls, self.options = 0, None
+
+    def ocr(self, images, **options):
+        self.ocr_calls += 1
+        yield {"rec_texts": ["from ocr"]}
+
+    def predict(self, images, **options):
+        self.options = options
+        result = next(iter(self.general_ocr_pipeline(images)))
+        yield result
+        result["rec_texts"].append("changed")
+
+
+class LayoutTextTest(unittest.TestCase):
+    def test_text_layer_replaces_ocr_for_one_page_only(self):
+        fake = FakeLayout()
+        pipeline = layout.LayoutPipeline(fake)
+        image, lines = np.zeros((100, 80, 3), np.uint8), [("text", (1, 2, 30, 14))]
+        result = next(pipeline.predict([image], text_lines=lines, use_doc_unwarping=True))
+        self.assertEqual((result["rec_texts"], result["rec_boxes"].tolist()), (["text"], [[1, 2, 30, 14]]))
+        self.assertEqual((fake.ocr_calls, fake.options["use_doc_unwarping"]), (0, False))
+        result = next(pipeline.predict([image], use_doc_unwarping=True))
+        self.assertEqual(result["rec_texts"], ["from ocr"])
+        self.assertEqual((fake.ocr_calls, fake.options["use_doc_unwarping"]), (1, True))
+        self.assertEqual(lines, [("text", (1, 2, 30, 14))])
+
+    def test_sideways_pages_go_through_ocr(self):
+        wide, tall = ("a long line", (0, 0, 90, 10)), ("a long line", (0, 0, 10, 90))
+        self.assertFalse(layout.is_sideways([wide, wide, tall, ("1", (0, 0, 5, 10))]))
+        self.assertTrue(layout.is_sideways([tall, tall, wide]))
+        self.assertFalse(layout.is_sideways([]))
 
 
 class ParagraphTest(unittest.TestCase):

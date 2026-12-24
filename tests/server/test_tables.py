@@ -36,8 +36,8 @@ class RuledTableTest(unittest.TestCase):
             for c, x in enumerate(XS[:-1]):
                 self.text(f"{r}{c}", x + 10, y + 8)
 
-    def read(self):
-        return ruled_table(self.image, (20, 20, 700, 280), self.texts, self.boxes)
+    def read(self, **kwargs):
+        return ruled_table(self.image, (20, 20, 700, 280), self.texts, self.boxes, **kwargs)
 
     def test_wrapped_text_stays_in_its_cell(self):
         self.grid()
@@ -46,6 +46,22 @@ class RuledTableTest(unittest.TestCase):
         table = self.read()
         self.assertIn("<tr><td>10第二行</td><td>11</td><td>12</td></tr>", table)
         self.assertEqual(table.count("<tr>"), 4)
+
+    def test_low_boxes_from_a_pdf(self):
+        self.grid()
+        for r, y in enumerate(YS[:-1]):
+            for c, x in enumerate(XS[:-1]):
+                self.text(f"{r}{c}", x + 40, y + 12, height=16)
+                self.line(x + 60, y + 8, x + 60, y + 28)  # 大字的筆畫：比字框高，比框線短
+        self.assertIn("colspan", self.read())  # 筆畫被當成欄線
+        self.assertEqual(self.read(tight=True).count("<td>"), 12)
+
+    def test_a_bullet_belongs_to_its_text(self):
+        self.grid()
+        self.fill_cells()
+        self.text("•", 30, 130, width=6, height=6)
+        self.text("item", 60, 122)
+        self.assertIn("<td>10•item</td>", self.read().replace(" ", ""))
 
     def test_light_lines_on_a_dark_table(self):
         self.image[:] = (150, 90, 40)
