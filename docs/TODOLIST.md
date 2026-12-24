@@ -55,9 +55,9 @@
   - 用法見 [API_USAGE.md](usage/API_USAGE.md)，實測見 [CONCURRENCY_DESIGN.md](analysis/CONCURRENCY_DESIGN.md) 第 9 節
 - [x] **評估可搜尋的 PDF**：原型可行、不用新增套件，見 [SEARCHABLE_PDF.md](analysis/SEARCHABLE_PDF.md)
 - [x] **評估 PaddleOCR-VL**：目前不換，見 [VLM_COMPARISON.md](analysis/VLM_COMPARISON.md)
-- [ ] **有大圖的頁，圖以外的文字改用文字層**（建議先做）
-  - 現在圖片超過頁面 5% 就整頁 OCR，即使文字層是好的。實例：表格中的人名被紅色印章壓住，OCR 漏掉整格、沒有任何提示，文字層裡卻有
-  - 調整偵測參數沒有用：27 頁 2,903 段文字，5 種設定漏掉 65–69 段，差別不大
+- [x] **有大圖的頁優先使用文字層**，圖裡的字由 OCR 補上（`textSource: mixed`），見 [PERFORMANCE.md](analysis/PERFORMANCE.md) 1.11 節
+  - 起因：表格中的人名被紅色印章壓住，OCR 漏掉整格、沒有任何提示，文字層裡卻有
+- [ ] 目錄頁的點線（`......`）讓文字層被誤判為「符號過多」，因此整頁 OCR
 - [ ] 實作可搜尋的 PDF（先解決文件第 5 節標「必須」的項目）
 - [ ] 輸出 Word / Excel：模型套件已支援，API 還沒有提供
 
