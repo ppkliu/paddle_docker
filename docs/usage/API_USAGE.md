@@ -45,6 +45,7 @@ OCR_VISUALIZE=1 ./run.sh ocr x.pdf   # 連同視覺化圖片一起輸出（回�
 | `pages` | string | 只處理這些頁，例如 `"1-5,8,10-"`（頁碼從 1 開始，`10-` 表示到最後一頁）。省略時處理全部 |
 | `mergeLines` | bool | 另外回傳合併好的段落（`paragraphs`），預設 `false` |
 | `layout` | bool | 版面與表格辨識，另外回傳 `markdown` 與 `blocks`，預設 `false`。服務要先設 `OCR_LAYOUT=1` |
+| `returnImages` | bool | 搭配 `layout`：在 `markdown` 保留圖片，並另外回傳 `images`，預設 `false` |
 
 有設定 `OCR_API_KEY` 時，`/ocr` 要帶標頭 `Authorization: Bearer <key>`。`run.sh` 會讀 `.env`；
 `eval_ocr.py` 與 `bench.py` 讀環境變數，請先 `export OCR_API_KEY=...`。
@@ -145,12 +146,15 @@ while total is None or start <= total:
 
 | 欄位 | 說明 |
 |------|------|
-| `markdown` | 整頁的 markdown，依閱讀順序；標題用 `#`，表格是 HTML（含合併儲存格）。不含圖片 |
+| `markdown` | 整頁的 markdown，依閱讀順序；標題用 `#`，表格是 HTML（含合併儲存格）。預設不含圖片 |
 | `blocks` | 每個區塊的 `type`（`text`、`doc_title`、`table`…）、`text`、`box` |
+| `images` | `returnImages: true` 時才有：`{markdown 裡的路徑: base64 的 JPEG}`，沒有圖片時是 `{}` |
 
 - **有完整框線的表格**：直接從影像找出框線與合併儲存格，再把文字放進所在的格子，通常不會錯列或掉字
 - **沒有框線、或只畫部分框線的表格**：由模型推測結構。簡單的可用，**多層表頭的財務報表會錯位**，也可能掉字。金額一定要核對
 - `markdown` 不含頁首、頁尾、頁碼，也不含圖片裡的字；`prunedResult` 仍有全部文字
+- **圖片**是從頁面影像（PDF 約 144 dpi）裁下來的，含向量圖表與獨立公式，不是 PDF 內嵌的原檔。
+  `markdown` 以 `![](imgs/….jpg)` 引用。路徑只在同一頁內不重複，**合併多頁時要加上頁碼**
 - **PDF 頁有可信的文字層時，文字直接取自 PDF**，模型只判斷版面與表格結構（`textSource` 為 `textLayer`），文字不會有辨識錯誤。
   條件與下一節相同；橫躺的頁、`visualize` 或 `returnWordBox` 為 `true` 時改用 OCR。帶 `"useTextLayer": false` 可以關閉
 - 每頁約 1.5–5 秒，直接取文字的頁約 0.6–3 秒。第一次使用要下載約 850 MB 模型並載入（載入約 10–20 秒）
