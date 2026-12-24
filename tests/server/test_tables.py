@@ -47,6 +47,13 @@ class RuledTableTest(unittest.TestCase):
         self.assertIn("<tr><td>10第二行</td><td>11</td><td>12</td></tr>", table)
         self.assertEqual(table.count("<tr>"), 4)
 
+    def test_a_line_cut_at_a_wide_gap_keeps_its_space(self):
+        self.grid()
+        self.fill_cells()
+        self.texts[3] = "3.22 "
+        self.text("获取", 110, 88)
+        self.assertIn("<td>3.22 获取</td>", self.read())
+
     def test_low_boxes_from_a_pdf(self):
         self.grid()
         for r, y in enumerate(YS[:-1]):

@@ -3,11 +3,14 @@
 執行方式見 test_fallback.py。
 """
 
+import base64
+import io
 import sys
 import unittest
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server"))
 import documents  # noqa: E402
@@ -72,15 +75,25 @@ class TextLayerTest(unittest.TestCase):
         self.assertEqual([line.text for line in lines], [SENTENCE, "1,234"])
 
     def test_close_cells_are_split_at_the_line_between_them(self):
-        cells = text_at(100, 700, "Left cell name") + text_at(190, 700, "Right cell")
+        cells = text_at(100, 700, "Left cell name") + text_at(182, 700, "Right cell")
         lines, _ = self.read(text_at(100, 742, SENTENCE) + cells)
         self.assertEqual(len(lines), 2)  # 兩格在 PDF 裡是同一行
         self.assertEqual(len(layout.split_at_rules(self.source.image(0), lines)), 2)
 
-        lines, _ = self.read(text_at(100, 742, SENTENCE) + cells + "185 690 m 185 720 l S\n")
+        lines, _ = self.read(text_at(100, 742, SENTENCE) + cells + "179 690 m 179 720 l S\n")
         pieces = layout.split_at_rules(self.source.image(0), lines)
         self.assertEqual([text for text, _ in pieces], [SENTENCE, "Left cell name", "Right cell"])
-        self.assertTrue(pieces[1][1][2] < 370 < pieces[2][1][0])  # x=185，倍率 2
+        self.assertTrue(pieces[1][1][2] < 358 < pieces[2][1][0])  # x=179，倍率 2
+
+    def test_neighbouring_tables_are_split_at_the_wide_gap(self):
+        def pieces(x):  # 兩張並排的表格：前一張的數字後面是後一張的項目，中間沒有線
+            row = text_at(100, 700, "2383.75") + text_at(x, 700, "Operating cost")
+            lines, _ = self.read(text_at(100, 742, SENTENCE) + row)
+            self.assertEqual(len(lines), 2)  # 在 PDF 裡是同一行
+            return [text for text, _ in layout.split_at_rules(self.source.image(0), lines)[1:]]
+
+        self.assertEqual(pieces(160), ["2383.75 ", "Operating cost"])  # 不在表格裡時會接回去，空格要留著
+        self.assertEqual(pieces(148), ["2383.75 Operating cost"])  # 一般的字距
 
     def test_rotated_page_keeps_positions_inside_the_page(self):
         lines, _ = self.read(text_at(100, 742, SENTENCE), page_extra="/Rotate 90")
@@ -266,6 +279,23 @@ class LayoutTextTest(unittest.TestCase):
         self.assertEqual(result["rec_texts"], ["from ocr"])
         self.assertEqual((fake.ocr_calls, fake.options["use_doc_unwarping"]), (1, True))
         self.assertEqual(lines, [("text", (1, 2, 30, 14))])
+
+    def test_pictures_are_returned_only_when_asked_for(self):
+        class Item:
+            def _to_markdown(self, pretty):
+                picture = Image.fromarray(np.full((20, 30, 3), (200, 30, 30), np.uint8))
+                return {
+                    "markdown_texts": "before\n\n![](imgs/a.jpg)\n\nafter",
+                    "markdown_images": {"imgs/a.jpg": picture, "imgs/table.jpg": picture},
+                }
+
+        self.assertEqual(layout.markdown_of(Item()), ("before\n\nafter", {}))
+        text, images = layout.markdown_of(Item(), pictures=True)
+        self.assertIn("![](imgs/a.jpg)", text)
+        self.assertEqual(list(images), ["imgs/a.jpg"])  # 內文沒有引用的不回傳
+        picture = Image.open(io.BytesIO(base64.b64decode(images["imgs/a.jpg"])))
+        self.assertEqual((picture.format, picture.size), ("JPEG", (30, 20)))
+        self.assertGreater(picture.getpixel((5, 5))[0], 150)  # 紅色沒有變成藍色
 
     def test_sideways_pages_go_through_ocr(self):
         wide, tall = ("a long line", (0, 0, 90, 10)), ("a long line", (0, 0, 10, 90))
