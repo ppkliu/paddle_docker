@@ -97,10 +97,58 @@ OCR_VISUALIZE=1 ./run.sh ocr x.pdf   # 連同視覺化圖片一起輸出（回�
 | `paragraphs` | 段落陣列（`mergeLines: true` 時） |
 | `markdown`、`blocks` | 見「版面與表格」（`layout: true` 時） |
 
-### 分批處理大檔
+### 大檔：非同步工作（`/jobs`）
 
-服務一次只處理一個請求，一份大檔會擋住後面的人。用 `pages` 每次處理 5–10 頁，別人的請求就能插進來，
-也能顯示進度。每一批都要重送整份檔案；檔案很大時，改用 URL 讓服務自己下載。
+檔案只上傳一次，先拿到編號，之後查進度、取結果。檔案直接寫到磁碟，不經過 base64，也不佔 RAM。
+
+| 呼叫 | 作用 |
+|------|------|
+| `POST /jobs?fileType=0&layout=true` | 本體就是檔案，參數與 `/ocr` 相同但放在網址。回 `202` 與 `jobId` |
+| `GET /jobs/{id}` | 狀態（`queued`、`running`、`done`、`failed`）、`pages`、`pagesDone`、`failedPages` |
+| `GET /jobs/{id}/result?from=1&limit=50` | 已完成的頁，格式與 `/ocr` 的 `ocrResults` 相同。**不必等全部完成** |
+| `DELETE /jobs/{id}` | 取消或刪除 |
+
+```bash
+H="Authorization: Bearer <key>"
+curl -s -H "$H" -T big.pdf -X POST "http://<host>:8866/jobs?fileType=0&layout=true"
+curl -s -H "$H" http://<host>:8866/jobs/<jobId>
+```
+
+```python
+import time, requests
+
+URL, HEADERS = "http://<host>:8866/jobs", {"Authorization": "Bearer <key>"}
+
+def call(method, url, **kw):
+    r = requests.request(method, url, headers=HEADERS, timeout=900, **kw).json()
+    if r["errorCode"]:
+        raise RuntimeError(r["errorMsg"])
+    return r["result"]
+
+with open("big.pdf", "rb") as f:                       # 串流上傳，不會整份讀進記憶體
+    job = call("POST", URL, params={"fileType": 0, "layout": "true"}, data=f)["jobId"]
+
+pages, start = [], 1
+while start:
+    result = call("GET", f"{URL}/{job}/result", params={"from": start})
+    pages += result["ocrResults"]
+    start = result.get("next")                         # 沒有 next = 不會再有新的頁
+    if start and not result["ocrResults"]:
+        time.sleep(2)
+call("DELETE", f"{URL}/{job}")
+```
+
+- 每次處理 4 頁就輪到下一個工作，`/ocr` 的小請求也能插進來。大檔進行中，1 頁的請求由 0.7 秒變 2.6 秒
+- **服務重啟會從中斷的頁繼續**。壞掉的頁只跳過那一頁，原因寫在 `failedPages`
+- 原檔在工作結束時就刪除；結果保留 `OCR_JOBS_KEEP_HOURS`（預設 24）小時
+- 不能用 `file`（網址）、`visualize`、`logId`、`useCache`；填了會回 `422`
+- 拒收時：`413` 檔案太大、`422` 檔案或參數錯誤、`429` 未完成的工作太多、`507` 磁碟空間不足
+- 上限與開關見 `.env.example` 的 `OCR_JOBS*`。`OCR_MAX_FILE_MB`、`OCR_MAX_PAGES` 只管 `/ocr`
+
+### 用 `/ocr` 分批處理
+
+建議用上面的 `/jobs`。關閉 `/jobs`、或一定要同步取得結果時，才用 `pages` 每次處理 5–10 頁。
+每一批都要重送整份檔案；檔案很大時，改用 URL 讓服務自己下載。
 
 ```python
 import base64, time, requests
@@ -161,6 +209,20 @@ while total is None or start <= total:
 - 兩組模型都載入時，整張卡的 VRAM 約 1.8 GB。載入前可用 VRAM 不到 1.6 GB 時，這個功能改用 CPU，一般 OCR 不受影響
 - 不會低分重跑；不含公式、印章與圖表辨識
 - 離線主機要先在能連網的機器用過一次 `layout: true`，再複製 `./models`
+
+### 支援的輸出格式
+
+| 格式 | 取得方式 |
+|------|---------|
+| JSON：文字、信心分數、每行外框 | 預設；`returnWordBox: true` 再加上每個字的外框 |
+| 純文字段落 | `mergeLines: true` 的 `paragraphs` |
+| Markdown，表格是 HTML（保留合併儲存格） | `layout: true` 的 `markdown` |
+| 版面區塊（種類、位置、內容） | `layout: true` 的 `blocks` |
+| 內文圖片（JPEG，base64） | `layout: true` 加 `returnImages: true` |
+| 標示辨識結果的圖片 | `visualize: true` |
+
+模型套件本身還能輸出 Word、Excel（表格）、HTML、LaTeX，但**本服務目前沒有提供**。
+可搜尋的 PDF 也還沒有，評估見 [SEARCHABLE_PDF.md](../analysis/SEARCHABLE_PDF.md)。
 
 ### 哪些頁會直接取文字
 
@@ -236,7 +298,7 @@ for i, page in enumerate(resp["result"]["ocrResults"], 1):
 |------|------|
 | `422 Unprocessable Entity` | 用了 multipart 上傳，或 JSON 缺 `file` |
 | `/health` 一直失敗 | 第一次啟動在下載模型；看 `./run.sh logs` |
-| 請求逾時 | 頁數多；服務一次只處理一個請求（見 [../analysis/CONCURRENCY_DESIGN.md](../analysis/CONCURRENCY_DESIGN.md)），排隊時間也算在內。加大 client timeout |
+| 請求逾時 | 頁數多；服務一次只處理一個請求（見 [../analysis/CONCURRENCY_DESIGN.md](../analysis/CONCURRENCY_DESIGN.md)），排隊時間也算在內。改用 `/jobs`，或加大 client timeout |
 | `500 Internal server error`（帶了 `useDocUnwarping: true`） | 服務沒有載入 UVDoc，見第 3 節 |
 | `422`，訊息是 `PDF has N pages, X requested; at most M per request` | 超過 `OCR_MAX_PAGES`，用 `pages` 分批，或調高上限 |
 | `422`，訊息是 `Invalid pages` | `pages` 格式錯誤，或頁碼超出範圍 |
