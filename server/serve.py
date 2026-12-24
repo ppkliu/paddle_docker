@@ -42,6 +42,7 @@ import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 
+import jobs
 import ocr_api
 from alerts import Alerts
 from guard import Guard
@@ -636,6 +637,20 @@ def main() -> None:
     _patch_worker([p for p in (pipeline, layout) if p], _env_int("OCR_IDLE_UNLOAD_SECONDS", 600))
     app = create_pipeline_app(pipeline, config)
     cache = ocr_api.install(app, pipeline, settings, layout)
+    job_queue = None
+    if _env_flag("OCR_JOBS", True) and _calls_are_serial():
+        job_queue = jobs.install(
+            app,
+            jobs.JobSettings(
+                dir=os.environ.get("OCR_JOBS_DIR", "").strip() or jobs.JobSettings.dir,
+                max_file_mb=_env_int("OCR_JOBS_MAX_FILE_MB", 1024),
+                max_pages=_env_int("OCR_JOBS_MAX_PAGES", 5000),
+                max_waiting=_env_int("OCR_JOBS_MAX_WAITING", 100),
+                keep_hours=_env_float("OCR_JOBS_KEEP_HOURS", 24),
+            ),
+            lambda request: ocr_api.make_task(request, settings, layout is not None),
+            lambda task: layout if task.layout else pipeline,
+        )
     api_key = os.environ.get("OCR_API_KEY", "").strip()
     if not api_key:
         log.warning("OCR_API_KEY is not set: anyone who can reach the port can use the service")
@@ -643,6 +658,8 @@ def main() -> None:
 
     def status():
         extra = {"layout": layout.status()} if layout else {}
+        if job_queue:
+            extra["jobs"] = job_queue.status()
         return {**pipeline.status(), "requests": guard.status(), "cache": cache.status(), **extra}
 
     app.get("/status", operation_id="getStatus")(status)

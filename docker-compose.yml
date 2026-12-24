@@ -75,6 +75,12 @@ services:
       - OCR_API_KEY=${OCR_API_KEY:-}
       - OCR_MAX_FILE_MB=${OCR_MAX_FILE_MB:-100}
       - OCR_MAX_REQUESTS=${OCR_MAX_REQUESTS:-8}
+      # 非同步工作（POST /jobs）：1 = 開；檔案上限 MB、頁數上限、未完成工作數上限、完成後保留幾小時
+      - OCR_JOBS=${OCR_JOBS:-1}
+      - OCR_JOBS_MAX_FILE_MB=${OCR_JOBS_MAX_FILE_MB:-1024}
+      - OCR_JOBS_MAX_PAGES=${OCR_JOBS_MAX_PAGES:-5000}
+      - OCR_JOBS_MAX_WAITING=${OCR_JOBS_MAX_WAITING:-100}
+      - OCR_JOBS_KEEP_HOURS=${OCR_JOBS_KEEP_HOURS:-24}
       # GPU 失效與恢復時通知的 webhook（留空 = 不通知）
       - OCR_ALERT_WEBHOOK=${OCR_ALERT_WEBHOOK:-}
       # PDF 渲染倍率（PaddleX 預設 2.0）；調低可降 RAM / VRAM，但小字辨識率會下降

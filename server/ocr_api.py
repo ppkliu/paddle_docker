@@ -320,6 +320,10 @@ async def read_file(file: str, session, max_bytes: int) -> bytes:
     return data
 
 
+def choose(value, default):
+    return default if value is None else value
+
+
 def _pipeline_options(request: Request) -> dict:
     return {
         "use_doc_orientation_classify": request.useDocOrientationClassify,
@@ -333,6 +337,23 @@ def _pipeline_options(request: Request) -> dict:
         "text_rec_score_thresh": request.textRecScoreThresh,
         "return_word_box": request.returnWordBox,
     }
+
+
+def make_task(request: Request, settings: Settings, layout: bool, visualize: bool = False) -> Task:
+    """What a request asks for. layout: whether this server has layout recognition."""
+    if request.layout and not layout:
+        raise HTTPException(422, "Layout recognition is off on this server (OCR_LAYOUT)")
+    retry = choose(request.retryLowConfidence, settings.retry_ratio > 0) and not request.layout
+    # The text layer has no word boxes and no drawing.
+    plain = not visualize and not request.returnWordBox
+    return Task(
+        options=_pipeline_options(request),
+        use_text=choose(request.useTextLayer, settings.text_layer) and plain,
+        retry_ratio=(settings.retry_ratio or Settings.retry_ratio) if retry else 0,
+        merge_lines=request.mergeLines,
+        layout=request.layout,
+        return_images=request.returnImages and request.layout,
+    )
 
 
 def _drawer(ctx, log_id):
@@ -371,29 +392,11 @@ def install(app, pipeline, settings: Settings, layout_pipeline=None) -> ResultCa
     if len(app.router.routes) != before - 1:
         raise RuntimeError("PaddleX internals changed: its /ocr route was not found")
 
-    def choose(value, default):
-        return default if value is None else value
-
-    def task_for(request: Request, visualize: bool) -> Task:
-        retry = choose(request.retryLowConfidence, settings.retry_ratio > 0) and not request.layout
-        # The text layer has no word boxes and no drawing.
-        plain = not visualize and not request.returnWordBox
-        return Task(
-            options=_pipeline_options(request),
-            use_text=choose(request.useTextLayer, settings.text_layer) and plain,
-            retry_ratio=(settings.retry_ratio or Settings.retry_ratio) if retry else 0,
-            merge_lines=request.mergeLines,
-            layout=request.layout,
-            return_images=request.returnImages and request.layout,
-        )
-
     @primary_operation(app, INFER_ENDPOINT, "infer")
     async def _infer(request: Request) -> AIStudioResultResponse[Result]:
-        if request.layout and layout_pipeline is None:
-            raise HTTPException(422, "Layout recognition is off on this server (OCR_LAYOUT)")
         log_id = request.logId or serving_utils.generate_log_id()
         visualize = choose(request.visualize, ctx.config.visualize)
-        task = task_for(request, visualize)
+        task = make_task(request, settings, layout_pipeline is not None, visualize)
         file_type = ocr_common.get_file_type(request)
         try:
             data = await read_file(request.file, ctx.aiohttp_session, settings.max_file_mb << 20)

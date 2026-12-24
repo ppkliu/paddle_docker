@@ -7,6 +7,7 @@ when it is asked for, so RAM does not grow with the number of pages.
 import ctypes
 import re
 import unicodedata
+from pathlib import Path
 from typing import NamedTuple
 
 import cv2
@@ -211,7 +212,8 @@ def read_text_layer(page, width: int, height: int):
 class PdfSource:
     """Every pdfium call is made under PaddleX's lock: pdfium is not thread-safe."""
 
-    def __init__(self, data: bytes, max_pages: int, pages: str | None = None):
+    def __init__(self, data: bytes | Path, max_pages: int, pages: str | None = None):
+        """A Path is read while it is used, so the file does not have to fit into RAM."""
         with pdfium_lock:
             self._doc = pdfium.PdfDocument(data)
             try:
@@ -284,7 +286,9 @@ class PdfSource:
 class ImageSource:
     """An image file, or the frames of a TIFF."""
 
-    def __init__(self, data: bytes, pages: str | None = None):
+    def __init__(self, data: bytes | Path, pages: str | None = None):
+        if isinstance(data, Path):
+            data = data.read_bytes()
         images, self.info = serving_utils.file_to_images(data, "IMAGE")
         self.total_pages = len(images)
         self._pages = select_pages(pages, self.total_pages)
@@ -316,5 +320,5 @@ class ImageSource:
         self._images = []
 
 
-def open_source(data: bytes, file_type: str, max_pages: int, pages: str | None = None):
+def open_source(data: bytes | Path, file_type: str, max_pages: int, pages: str | None = None):
     return PdfSource(data, max_pages, pages) if file_type == "PDF" else ImageSource(data, pages)

@@ -5,6 +5,7 @@ import json
 import uuid
 
 PUBLIC_PATHS = ("/health", "/status")  # for monitoring; neither shows any document content
+TO_DISK = "/jobs"  # uploads that do not stay in RAM; they have their own limits (jobs.py)
 MAX_DISCARD = 256 << 20  # bytes of a refused body to read before answering
 
 
@@ -39,7 +40,7 @@ class Guard:
         if self._key and not self._authorized(headers.get(b"authorization", b"")):
             await _refuse(receive, send, 401, "Missing or wrong API key", (b"www-authenticate", b"Bearer"))
             return
-        if scope["method"] != "POST":
+        if scope["method"] != "POST" or scope["path"] == TO_DISK:
             await self.app(scope, receive, send)
             return
         too_large = f"File is larger than {self._max_file_mb} MB (OCR_MAX_FILE_MB)"
