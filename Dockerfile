@@ -54,7 +54,7 @@ RUN pip install --upgrade pip setuptools wheel && \
                "${SP}"/paddle/libs/libflashattn*.so "${SP}/paddle/libs/libflashmaskv2.so" ; \
     fi
 
-# 1 = 安裝版面與表格辨識需要的套件（約 240 MB）。要用時再設 OCR_LAYOUT=1，模型在第一次使用時下載
+# 1 = 安裝版面與表格辨識需要的套件（約 240 MB）。OCR_LAYOUT 的預設值跟著它，模型在第一次使用時下載
 ARG INSTALL_LAYOUT=1
 RUN if [ "${INSTALL_LAYOUT}" = "1" ]; then \
         pip install "paddlex[ocr]==$(python3 -c 'from importlib.metadata import version; print(version("paddlex"))')" ; \
@@ -96,7 +96,7 @@ ENV OCR_DEVICE=auto \
     OCR_RETRY_LOW_RATIO=0.02 \
     OCR_CACHE_MB=64 \
     OCR_PAGES_IN_PROGRESS=2 \
-    OCR_LAYOUT=0 \
+    OCR_LAYOUT=${INSTALL_LAYOUT} \
     OCR_MAX_FILE_MB=100 \
     OCR_MAX_REQUESTS=8
 

@@ -69,8 +69,8 @@ services:
       - OCR_CACHE_MB=${OCR_CACHE_MB:-64}
       # 同時處理幾頁，讓 CPU 準備與 GPU 推論重疊
       - OCR_PAGES_IN_PROGRESS=${OCR_PAGES_IN_PROGRESS:-2}
-      # 1 = 允許版面與表格辨識（請求帶 layout: true）
-      - OCR_LAYOUT=${OCR_LAYOUT:-0}
+      # 1 = 允許版面與表格辨識（請求帶 layout: true，那時才載入模型）；image 用 INSTALL_LAYOUT=0 建置時要設 0
+      - OCR_LAYOUT=${OCR_LAYOUT:-1}
       # 存取控制：金鑰（留空 = 不驗證）、檔案大小上限 MB、同時接受的請求數（0 = 不限）
       - OCR_API_KEY=${OCR_API_KEY:-}
       - OCR_MAX_FILE_MB=${OCR_MAX_FILE_MB:-100}
