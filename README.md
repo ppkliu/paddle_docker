@@ -93,7 +93,7 @@ cp .env.example .env
 - `visualize`：服務端預設會附上視覺化圖片（每頁 3 張 base64），只要文字時請帶 `false`
 - 其他可選參數：`useDocOrientationClassify`、`useDocUnwarping`、`useTextlineOrientation`、
   `textDetLimitSideLen`、`textRecScoreThresh`、`visualize` 等
-- `pages: "1-5,8"` 只處理指定的頁；`mergeLines: true` 合併成段落；`layout: true` 回傳含表格的 markdown（要先設 `OCR_LAYOUT=1`）
+- `pages: "1-5,8"` 只處理指定的頁；`mergeLines: true` 合併成段落；`layout: true` 回傳含表格的 markdown（需要 `OCR_LAYOUT=1`，預設已開）
 - 有設定 `OCR_API_KEY` 時，要帶 `Authorization: Bearer <key>`
 - 回應：`result.ocrResults[]` 每頁一筆，文字在 `prunedResult.rec_texts`，框在 `prunedResult.rec_boxes`
 
@@ -123,7 +123,7 @@ curl -fsS -X POST http://localhost:8866/ocr \
 | `.env` 的 `OCR_RETRY_LOW_RATIO` | 低分文字佔一頁字數的比例達到這個值就用更高解析度重跑，預設 `0.02`，`0` 關閉 | `./run.sh restart` |
 | `.env` 的 `OCR_CACHE_MB` | 結果快取的記憶體上限，預設 `64`，`0` 關閉 | `./run.sh restart` |
 | `.env` 的 `OCR_PAGES_IN_PROGRESS` | 同時處理幾頁，讓 CPU 準備與 GPU 推論重疊，預設 `2`；`1` 關閉。CPU 模式固定一頁 | `./run.sh restart` |
-| `.env` 的 `OCR_LAYOUT` | `1` 允許版面與表格辨識，預設 `0`。第一次使用時下載約 850 MB 模型，載入後多用約 1.4 GB VRAM | `./run.sh restart` |
+| `.env` 的 `OCR_LAYOUT` | `1`（預設）允許版面與表格辨識，請求帶 `layout: true` 時才載入模型；`0` 關閉。第一次使用時下載約 850 MB 模型，載入後多用約 1.4 GB VRAM | `./run.sh restart` |
 | `.env` 的 `OCR_API_KEY` | API 金鑰，預設留空不驗證。`/health` 與 `/status` 不需要金鑰 | `./run.sh restart` |
 | `.env` 的 `OCR_MAX_FILE_MB` | 單一檔案大小上限，預設 `100`，超過回 `413`；`0` 不限 | `./run.sh restart` |
 | `.env` 的 `OCR_MAX_REQUESTS` | 同時接受幾個請求（含排隊中的），預設 `8`，超過回 `429`；`0` 不限 | `./run.sh restart` |

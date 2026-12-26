@@ -44,7 +44,7 @@ OCR_VISUALIZE=1 ./run.sh ocr x.pdf   # 連同視覺化圖片一起輸出（回�
 
 | `pages` | string | 只處理這些頁，例如 `"1-5,8,10-"`（頁碼從 1 開始，`10-` 表示到最後一頁）。省略時處理全部 |
 | `mergeLines` | bool | 另外回傳合併好的段落（`paragraphs`），預設 `false` |
-| `layout` | bool | 版面與表格辨識，另外回傳 `markdown` 與 `blocks`，預設 `false`。服務要先設 `OCR_LAYOUT=1` |
+| `layout` | bool | 版面與表格辨識，另外回傳 `markdown` 與 `blocks`，預設 `false`。服務需要 `OCR_LAYOUT=1`（預設） |
 | `returnImages` | bool | 搭配 `layout`：在 `markdown` 保留圖片，並另外回傳 `images`，預設 `false` |
 
 有設定 `OCR_API_KEY` 時，`/ocr` 要帶標頭 `Authorization: Bearer <key>`。`run.sh` 會讀 `.env`；
@@ -190,7 +190,7 @@ while total is None or start <= total:
 
 ### 版面與表格（`layout`）
 
-使用 PP-StructureV3，辨識文字的模型與 `/ocr` 相同。先在 `.env` 設 `OCR_LAYOUT=1` 再 `./run.sh restart`。
+使用 PP-StructureV3，辨識文字的模型與 `/ocr` 相同。服務需要 `OCR_LAYOUT=1`（預設）；舊的 `.env` 寫著 `0` 時，改成 `1` 再 `./run.sh restart`。
 
 | 欄位 | 說明 |
 |------|------|
@@ -308,7 +308,7 @@ for i, page in enumerate(resp["result"]["ocrResults"], 1):
 | `500 Internal server error`（帶了 `useDocUnwarping: true`） | 服務沒有載入 UVDoc，見第 3 節 |
 | `422`，訊息是 `PDF has N pages, X requested; at most M per request` | 超過 `OCR_MAX_PAGES`，用 `pages` 分批，或調高上限 |
 | `422`，訊息是 `Invalid pages` | `pages` 格式錯誤，或頁碼超出範圍 |
-| `422`，訊息是 `Layout recognition is off` | 服務沒有設 `OCR_LAYOUT=1` |
+| `422`，訊息是 `Layout recognition is off` | 服務設了 `OCR_LAYOUT=0` |
 | `401` | 缺少金鑰或金鑰錯誤 |
 | `413` | 檔案超過 `OCR_MAX_FILE_MB` |
 | `429` | 同時的請求超過 `OCR_MAX_REQUESTS`。等 `Retry-After` 秒再送 |

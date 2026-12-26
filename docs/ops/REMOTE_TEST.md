@@ -5,7 +5,7 @@
 
 ## 1. 確認設定與版本
 
-`.env` 要有這兩行。`OCR_LAYOUT` 預設是 0，不改就沒有 markdown 與表格；改完要 `./run.sh restart`。
+`.env` 要是這兩個值（都是預設值）。舊的 `.env` 可能還寫著 `OCR_LAYOUT=0`，那樣就沒有 markdown 與表格；改完要 `./run.sh restart`。
 
 ```
 OCR_LAYOUT=1
