@@ -5,7 +5,7 @@
 
 ## 1. 確認設定與版本
 
-`.env` 要是這兩個值（都是預設值）。舊的 `.env` 可能還寫著 `OCR_LAYOUT=0`，那樣就沒有 markdown 與表格；改完要 `./run.sh restart`。
+`.env` 要是這兩個值（都是預設值）。舊的 `.env` 可能還寫著 `OCR_LAYOUT=0`，那樣就沒有 markdown 與表格；執行 `./sync-env.sh --set OCR_LAYOUT=1`，再 `./run.sh restart`。
 
 ```
 OCR_LAYOUT=1

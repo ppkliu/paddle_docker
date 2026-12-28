@@ -69,13 +69,13 @@ cd .. && mv paddle_docker paddle_docker.old
 
 # 執行第 1 節的步驟 2 與步驟 3，之後把舊的模型與資料搬過來，省去重新下載：
 mv ../paddle_docker.old/models ../paddle_docker.old/data .
-diff ../paddle_docker.old/.env .env      # 把自訂過的值（例如 port）改到新的 .env
+cp ../paddle_docker.old/.env .env && ./sync-env.sh   # 沿用自訂的值，補上新參數，並列出與預設不同的值
 
 # 接著執行步驟 4 到 8
 ```
 
 - 模型要用 `mv`，不要用 `cp`：裡面有容器以 root 建立的檔案，一般帳號不能讀，`cp` 會失敗
-- 舊 `.env` 不要整份覆蓋新的。`OCR_DEVICE` 現在只接受 `auto` 與 `cpu`，設成 `gpu` 會無法啟動
+- 看一下 `sync-env.sh` 列出的「和預設值不同的參數」，不是刻意設定的就改回預設。`OCR_DEVICE` 現在只接受 `auto` 與 `cpu`，設成 `gpu` 會無法啟動
 - 要回到舊版：在新目錄 `./run.sh stop`，把 `models`、`data` 搬回 `paddle_docker.old`，
   `docker tag paddleocr:prev paddleocr:latest`，再到舊目錄 `./run.sh start`
 
@@ -100,11 +100,17 @@ docker tag paddleocr:latest paddleocr:prev     # 保留舊 image，回退用
 | 只有 `run.sh` / 文件 | 不需重建 |
 | 完全重來（懷疑快取壞掉） | `./build.sh --no-cache`，會重新下載全部套件 |
 
-`.env` 不在版控，`git pull` 不會覆蓋它。但新版若在 `.env.example` 加了新設定，要自己比對補上：
+`.env` 不在版控（可能有金鑰），`git pull` 不會覆蓋它。`./run.sh start` 與 `restart` 會自動執行 `sync-env.sh`，
+把 `.env.example` 有而 `.env` 沒有的參數補上預設值。寫入前會備份成 `.env.bak-<時間>`。
 
 ```bash
-diff <(grep -oE '^[A-Z_]+=' .env.example | sort) <(grep -oE '^[A-Z_]+=' .env | sort)
+./sync-env.sh -n                     # 只檢查：列出缺少的參數、舊值、和預設值不同的參數
+./sync-env.sh                        # 補上缺少的參數
+./sync-env.sh --set OCR_LAYOUT=1     # 修改已經存在的值
+./run.sh restart                     # 生效
 ```
+
+**已經存在的值不會自動更動**，只會提醒。舊 `.env` 裡的 `OCR_LAYOUT=0` 就要用 `--set` 改，否則沒有表格與標題。
 
 ## 3. 遠端不能連外網（離線搬運）
 

@@ -108,6 +108,9 @@ curl -fsS -X POST http://localhost:8866/ocr \
 
 ## 服務設定
 
+更新版本後，舊的 `.env` 不會有新參數：`./run.sh start` 與 `restart` 會自動補上預設值，已經存在的值只提醒、不更動。
+手動檢查用 `./sync-env.sh -n`，修改用 `./sync-env.sh --set 參數=值`。
+
 | 位置 | 內容 | 生效方式 |
 |------|------|----------|
 | `config/OCR.yaml` | pipeline 預設：偵測縮放（最長邊 1600）、要載入哪些模型（預設不載入 UVDoc 展平） | `./run.sh restart` |
