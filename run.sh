@@ -15,6 +15,11 @@ set -euo pipefail
 CALLER_PWD="$PWD"             # 相對路徑的檔案參數以呼叫時的目錄為準
 cd "$(dirname "$0")"
 
+# 新版加了參數時，舊的 .env 不會有：啟動前補上預設值，並提醒過時的值
+case "${1:-start}" in
+  start|restart) ./sync-env.sh --quiet || echo "⚠️  無法檢查 .env，照原本的設定啟動" ;;
+esac
+
 CALLER_DEVICE="${OCR_DEVICE:-}"   # 命令列指定的裝置優先於 .env
 if [[ -f .env ]]; then
   set -a; source .env; set +a
