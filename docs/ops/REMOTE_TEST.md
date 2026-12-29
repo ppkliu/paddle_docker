@@ -26,6 +26,7 @@ curl -s http://localhost:8866/status; echo
 
 ```bash
 ./run.sh test                    # 測試 PDF 有辨識出文字
+./run.sh test-layout             # 小表格圖有轉成表格；第一次會下載約 850 MB 模型。失敗時結束碼 1
 python3 tests/zh/eval_ocr.py     # 中文錯字率（CER），整體約 0.07%
 ./check-server.sh --oom          # 品質、速度、記憶體，約 6–8 分鐘
 ```

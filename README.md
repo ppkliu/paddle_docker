@@ -42,6 +42,7 @@ cp .env.example .env                # 依實際環境調整
 ./run.sh status                     # 確認健康
 ./run.sh test                       # 產生 2 頁測試 PDF 並 OCR
 ./run.sh test path/to/file.pdf      # 用自己的 PDF 測試，印出每頁文字
+./run.sh test-layout                # 送一張小表格圖，檢查版面辨識回傳的表格（第一次會下載約 850 MB 模型）
 ./run.sh ocr  path/to/file.pdf      # 輸出完整 JSON
 ```
 
