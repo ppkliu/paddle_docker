@@ -7,6 +7,7 @@
 #   ./run.sh logs             # 追蹤 log
 #   ./run.sh status           # 狀態
 #   ./run.sh test [檔案]      # 發送 OCR 測試請求；不給檔案時在容器內產生一份測試 PDF
+#   ./run.sh test-layout      # 送一張小表格圖做版面辨識，檢查回傳的表格；第一次會下載模型（約 850 MB）
 #   ./run.sh ocr <檔案>       # OCR 指定的 PDF / 圖片，輸出完整 JSON（文字、分數、座標）
 # 環境變數:
 #   OCR_DEVICE=cpu            # 強制用 CPU（預設 auto：有 GPU 就用 GPU，不能用時改用 CPU）
@@ -65,8 +66,8 @@ URL="http://localhost:${PORT}"
 
 # 把檔案包成 PaddleX serving 的 JSON 請求：{"file": base64, "fileType": 0=PDF / 1=圖片}
 # 用 --data @檔案，避免大檔 base64 超過命令列長度上限
-post_file() {
-  local file="$1" ftype req rc=0 visualize=false
+post_file() {  # post_file <檔案> [附加的 JSON 欄位，例如 ,"layout":true]
+  local file="$1" extra="${2:-}" ftype req rc=0 visualize=false
   [[ "$file" == /* ]] || file="${CALLER_PWD}/${file}"
   [[ "${OCR_VISUALIZE:-0}" == 1 ]] && visualize=true
   [[ -f "$file" ]] || { echo "找不到檔案: $file" >&2; return 1; }
@@ -75,7 +76,7 @@ post_file() {
     *)     ftype=1 ;;
   esac
   req=$(mktemp)
-  printf '{"fileType":%d,"visualize":%s,"file":"' "$ftype" "$visualize" > "$req"
+  printf '{"fileType":%d,"visualize":%s%s,"file":"' "$ftype" "$visualize" "$extra" > "$req"
   base64 -w0 "$file" >> "$req"
   printf '"}' >> "$req"
   # 金鑰用設定檔傳給 curl，不會出現在程序列表
@@ -152,12 +153,49 @@ pages[0].save("/app/data/paddleocr_test.pdf", save_all=True, append_images=pages
     fi
     post_file "$TEST_FILE" | summarize
     ;;
+  test-layout)
+    echo "=== 測試版面與表格辨識（${URL}/ocr）==="
+    STATUS=$(curl -fsS "${URL}/status") || { echo "✗ 服務沒有回應，請先 ./run.sh start" >&2; exit 1; }
+    if [[ "$STATUS" != *'"layout"'* ]]; then
+      echo "✗ 沒有開啟版面辨識。開啟：./sync-env.sh --set OCR_LAYOUT=1 && ./run.sh restart" >&2
+      exit 1
+    fi
+    TEST_FILE="${PWD}/data/paddleocr_table.png"
+    mkdir -p data
+    docker exec paddleocr python3 -c '
+from PIL import Image, ImageDraw, ImageFont
+img = Image.new("RGB", (420, 200), "white")
+d = ImageDraw.Draw(img)
+for r, row in enumerate((("Pin", "Name"), ("1", "VDD"), ("2", "SCL"))):
+    for c, text in enumerate(row):
+        x, y = 20 + c * 190, 15 + r * 56
+        d.rectangle([x, y, x + 190, y + 56], outline="black", width=2)
+        d.text((x + 20, y + 12), text, fill="black", font=ImageFont.load_default(size=26))
+img.save("/app/data/paddleocr_table.png")
+'
+    SECONDS=0
+    RESPONSE=$(post_file "$TEST_FILE" ',"layout":true,"useCache":false') || {
+      echo "✗ 請求失敗（${SECONDS} 秒）。401 = OCR_API_KEY 不對；其他錯誤看 docker logs --tail 50 paddleocr" >&2; exit 1; }
+    echo "耗時 ${SECONDS} 秒（第一次含下載與載入模型）"
+    python3 -c '
+import json, re, sys
+want = [["Pin", "Name"], ["1", "VDD"], ["2", "SCL"]]
+markdown = json.load(sys.stdin)["result"]["ocrResults"][0].get("markdown") or ""
+rows = [[re.sub("<[^>]+>", "", c).strip() for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", r, re.S)]
+        for r in re.findall(r"<tr[^>]*>(.*?)</tr>", markdown, re.S)]
+for row in rows:
+    print("  | " + " | ".join(row) + " |")
+if rows != want:
+    sys.exit(f"✗ 表格和預期不同，預期 {want}，回傳的 markdown：{markdown[:500]!r}")
+print("✓ 表格的列、欄與文字都正確")
+' <<<"$RESPONSE"
+    ;;
   ocr)
     [[ -n "${2:-}" ]] || { echo "Usage: $0 ocr <file.pdf|image>"; exit 1; }
     post_file "$2"
     ;;
   *)
-    echo "Usage: $0 {start|stop|restart|logs|status|test [file]|ocr <file>}"
+    echo "Usage: $0 {start|stop|restart|logs|status|test [file]|test-layout|ocr <file>}"
     exit 1
     ;;
 esac
