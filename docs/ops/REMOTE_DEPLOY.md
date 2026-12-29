@@ -83,11 +83,20 @@ cp ../paddle_docker.old/.env .env && ./sync-env.sh   # 沿用自訂的值，補�
 
 ```bash
 cd <部署目錄>/paddle_docker
-git pull --ff-only
+./update.sh                                    # 列出新的 commit，輸入 y 才更新；會提示要不要重新 build
 docker tag paddleocr:latest paddleocr:prev     # 保留舊 image，回退用
 ./build.sh                                     # 沒改到的 layer 會走快取，通常幾分鐘
 ./run.sh restart                               # down + up，會重新挑選 GPU
 ./run.sh status && ./run.sh test
+```
+
+只想知道有沒有更新時用 `./check-update.sh`，它不更動程式檔案。有未提交的修改、或本機有自己的 commit 時，`update.sh` 會停下來。
+
+用 agentgate 讓 agent 操作時，**登記 `check-update.sh`，不要登記 `update.sh`**：新的程式碼會以擁有者的身分執行，要由你看過再更新。
+登記時一定要寫出腳本名稱，沒寫會登記全部的腳本：
+
+```bash
+sudo agentgate-admin project add <部署目錄>/paddle_docker run.sh sync-env.sh check-update.sh
 ```
 
 更新後的完整測試步驟見 [REMOTE_TEST.md](REMOTE_TEST.md)。
@@ -100,7 +109,7 @@ docker tag paddleocr:latest paddleocr:prev     # 保留舊 image，回退用
 | 只有 `run.sh` / 文件 | 不需重建 |
 | 完全重來（懷疑快取壞掉） | `./build.sh --no-cache`，會重新下載全部套件 |
 
-`.env` 不在版控（可能有金鑰），`git pull` 不會覆蓋它。`./run.sh start` 與 `restart` 會自動執行 `sync-env.sh`，
+`.env` 不在版控（可能有金鑰），更新程式不會覆蓋它。`./run.sh start` 與 `restart` 會自動執行 `sync-env.sh`，
 把 `.env.example` 有而 `.env` 沒有的參數補上預設值。寫入前會備份成 `.env.bak-<時間>`。
 
 ```bash
