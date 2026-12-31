@@ -13,3 +13,6 @@ bak/
 # Python 快取
 __pycache__/
 *.pyc
+
+# 離線包產物
+dist/

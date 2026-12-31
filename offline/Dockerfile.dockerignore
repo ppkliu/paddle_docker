@@ -1,0 +1,6 @@
+*
+!models/official_models
+!models/fonts
+!offline/smoke.py
+# 下載工具的快取，執行時用不到，而且部分檔案只有 root 能讀
+**/.cache
