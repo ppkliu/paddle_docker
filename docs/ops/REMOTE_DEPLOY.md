@@ -121,29 +121,35 @@ sudo agentgate-admin project add <部署目錄>/paddle_docker run.sh sync-env.sh
 
 **已經存在的值不會自動更動**，只會提醒。舊 `.env` 裡的 `OCR_LAYOUT=0` 就要用 `--set` 改，否則沒有表格與標題。
 
-## 3. 遠端不能連外網（離線搬運）
+## 3. 遠端不能連外網（離線包）
 
-在可連網、同架構（x86_64）的機器上：
+離線包把模型也放進映像，內網機不需要外網、原始碼或另外的模型檔。
 
-```bash
-./build.sh
-./run.sh start && ./run.sh test                # 順便把模型下載到 ./models
-docker save paddleocr:latest | gzip > paddleocr-image.tar.gz      # 原始 image 約 5.7 GB，壓縮後大小未實測
-tar czf paddleocr-models.tar.gz models/
-git bundle create paddle_docker.bundle --all                      # 或直接打包整個目錄
-```
-
-傳到遠端後：
+**打包**（可連網、x86_64 的機器）：
 
 ```bash
-docker load < paddleocr-image.tar.gz
-git clone paddle_docker.bundle paddle_docker && cd paddle_docker
-tar xzf ../paddleocr-models.tar.gz             # 還原成 ./models
-cp .env.example .env
-#   .env 設 PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
-#   （關閉檢查時必須留空；寫 False 也會被當成 true）
-./run.sh start && ./run.sh test                # 不要執行 ./build.sh，離線一定會失敗
+./build.sh                       # 只有 server/ 等程式改過才需要
+./offline/pack-offline.sh        # 產物在 dist/<日期>-<commit>/
 ```
+
+打包時會確認映像與目前的原始碼一致、模型齊全，並在沒有網路的容器裡實測文字與表格辨識，不通過就不產生包。
+缺模型時先執行 `./run.sh start && ./run.sh test && ./run.sh test-layout`。
+
+**部署**：把 `dist/<日期>-<commit>/` 裡的三個檔案用 binary 模式上傳到內網機的同一個目錄，然後：
+
+```bash
+bash paddleocr-deploy.sh check       # 只檢查
+bash paddleocr-deploy.sh deploy      # 載入、啟動、實測；失敗會自動還原
+bash paddleocr-deploy.sh rollback    # 換回上一版
+```
+
+- 設定在 `/opt/AgentWiki/shared/paddleocr/.env`（用 `OCR_HOME` 換位置）。第一次部署會產生 API 金鑰；
+  改完設定用 `paddleocr-deploy.sh start` 生效。
+- 有 GPU 且容器用得到時用 GPU，否則用 CPU。用 `OCR_USE=gpu` 或 `OCR_USE=cpu` 指定。
+- 離線包有自己的 compose 設定，不使用 `run.sh`。主機上已有 `run.sh` 啟動的 `paddleocr` 容器時會停下來，不會動它。
+- 只要映像、不用部署腳本：`docker load -i paddleocr-offline-*.tar.gz`，再執行
+  `docker run -d --init --restart unless-stopped --gpus all -p 8866:8866 -e OCR_API_KEY=<金鑰> paddleocr-offline:<版本>`
+  （沒有 GPU 就拿掉 `--gpus all`）。
 
 ## 4. 回退
 

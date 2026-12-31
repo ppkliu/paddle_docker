@@ -168,7 +168,8 @@ curl -s http://localhost:8866/status   # 目前用哪個裝置、是否已降級
 模型下載到容器內 `/models`（`PADDLE_PDX_CACHE_HOME`），掛載自 host 的 `PADDLEOCR_MODELS_DIR`（預設 `./models`），
 重建容器不會重新下載。
 
-離線 / 內網主機：
+離線 / 內網主機：建議用離線包（映像內含模型、一鍵部署），見
+[docs/ops/REMOTE_DEPLOY.md](docs/ops/REMOTE_DEPLOY.md) 第 3 節。要自己搬模型時：
 1. 在可連網的機器上 `./run.sh start` 一次，等模型下載完成
 2. 把 `./models/` 整個複製到目標主機的 `PADDLEOCR_MODELS_DIR`
 3. 目標主機 `.env` 設 `PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True`（要啟用檢查時必須**留空**，寫 `False` 也會被當成 true）
